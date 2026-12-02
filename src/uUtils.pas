@@ -6,7 +6,7 @@
 //  * Purpose   : Miscellaneous utility routines
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -81,7 +81,12 @@ type
   TReadCondition = (
     rcReadIfReadAccessPresent,
     rcReadIfReadWriteAccessPresent,
+    rcReadIfExecuteAccessPresent,
     rcReadAllwais);
+
+  function CanRead(const MBI: TMemoryBasicInformation): Boolean;
+  function CanWrite(const MBI: TMemoryBasicInformation): Boolean;
+  function CanExecute(const MBI: TMemoryBasicInformation): Boolean;
 
     /// <summary>
     ///  Reads data from a remote process
@@ -154,8 +159,10 @@ type
 
 implementation
 
+{$IFNDEF UNIT_TEST}
 uses
   uProcessMM;
+{$ENDIF}
 
 var
   hShell32: HMODULE = 0;
@@ -357,6 +364,22 @@ begin
   SendMessage(AHandle, EM_SHOWBALLOONTIP, 0, LPARAM(@BaloonTip));
 end;
 
+function CanRead(const MBI: TMemoryBasicInformation): Boolean;
+begin
+  Result := MBI.State = MEM_COMMIT;
+  if Result then
+    Result := MBI.Protect and (
+      PAGE_EXECUTE or
+      PAGE_EXECUTE_READ or
+      PAGE_EXECUTE_READWRITE or
+      PAGE_EXECUTE_WRITECOPY or
+      PAGE_READONLY or
+      PAGE_READWRITE or
+      PAGE_WRITECOPY) <> 0;
+  if Result then
+    Result := (MBI.Protect and PAGE_GUARD) = 0;
+end;
+
 function CanWrite(const MBI: TMemoryBasicInformation): Boolean;
 const
   PAGE_WRITECOMBINE = $400;
@@ -373,32 +396,30 @@ begin
     Result := (MBI.Protect and PAGE_GUARD) = 0;
 end;
 
+function CanExecute(const MBI: TMemoryBasicInformation): Boolean;
+begin
+  Result := MBI.State = MEM_COMMIT;
+  if Result then
+    Result := MBI.Protect and (
+      PAGE_EXECUTE or
+      PAGE_EXECUTE_READ or
+      PAGE_EXECUTE_READWRITE or
+      PAGE_EXECUTE_WRITECOPY) <> 0;
+  if Result then
+    Result := (MBI.Protect and PAGE_GUARD) = 0;
+end;
+
 function ReadProcessData(Process: THandle; Address, OutBuffer: Pointer;
   var Size: NativeUInt; out RegionSize: NativeUInt;
   ReadCondition: TReadCondition): Boolean;
 var
   MBI: TMemoryBasicInformation;
-
-  function CanRead: Boolean;
-  begin
-    Result := MBI.State = MEM_COMMIT;
-    if Result then
-      Result := MBI.Protect and (
-        PAGE_EXECUTE_READ or
-        PAGE_EXECUTE_READWRITE or
-        PAGE_EXECUTE_WRITECOPY or
-        PAGE_READONLY or
-        PAGE_READWRITE or
-        PAGE_WRITECOPY) <> 0;
-    if Result then
-      Result := (MBI.Protect and PAGE_GUARD) = 0;
-  end;
-
-var
   dwLength: Cardinal;
   OldProtect: Cardinal;
+  ProtectChanged: Boolean;
 begin
   Result := False;
+  ProtectChanged := False;
   dwLength := SizeOf(TMemoryBasicInformation);
   RegionSize := 0;
   if VirtualQueryEx(Process,
@@ -418,7 +439,7 @@ begin
   // и как следствие перестает работать GetTickCount и прочее
   // поэтому отключаем лишние телодвижения
 
-  if (ReadCondition = rcReadAllwais) and CanRead then
+  if (ReadCondition = rcReadAllwais) and CanRead(MBI) then
     ReadCondition := rcReadIfReadAccessPresent;
 
   RegionSize := MBI.RegionSize -
@@ -426,20 +447,33 @@ begin
 
   case ReadCondition of
     rcReadIfReadAccessPresent:
-      if not CanRead then
+      if not CanRead(MBI) then
       begin
         Size := 0;
         Exit;
       end;
     rcReadIfReadWriteAccessPresent:
-      if not (CanRead and CanWrite(MBI)) then
+      if not (CanRead(MBI) and CanWrite(MBI)) then
+      begin
+        Size := 0;
+        Exit;
+      end;
+    rcReadIfExecuteAccessPresent:
+      if not CanExecute(MBI) then
       begin
         Size := 0;
         Exit;
       end;
     rcReadAllwais:
-      VirtualProtectEx(Process, MBI.BaseAddress, MBI.RegionSize,
-        PAGE_READONLY, OldProtect);
+    begin
+      if MBI.State <> MEM_COMMIT then
+      begin
+        Size := 0;
+        Exit;
+      end;
+      ProtectChanged := VirtualProtectEx(Process, MBI.BaseAddress,
+        MBI.RegionSize, PAGE_READONLY, OldProtect);
+    end;
   end;
 
   // clamp the size so it doesn’t exceed the region boundar
@@ -451,9 +485,9 @@ begin
   Result := ReadProcessMemory(Process, Address,
     OutBuffer, Size, Size);
 
-  if ReadCondition = rcReadAllwais then
-    VirtualProtectEx(Process, MBI.BaseAddress, MBI.RegionSize,
-      OldProtect, OldProtect);
+  if ProtectChanged then
+    VirtualProtectEx(Process, MBI.BaseAddress,
+      MBI.RegionSize, OldProtect, OldProtect);
 end;
 
 function WriteProcessData(Process: THandle; Address, InBuffer: Pointer;
@@ -462,6 +496,8 @@ var
   MBI: TMemoryBasicInformation;
   dwLength: Cardinal;
   OldProtect: Cardinal;
+  SystemInfo: TSystemInfo;
+  PageMask, RegionEnd, ProtectStart, ProtectEnd: NativeUInt;
 begin
   Result := False;
   dwLength := SizeOf(TMemoryBasicInformation);
@@ -471,13 +507,21 @@ begin
     Result := WriteProcessMemory(Process, Address, InBuffer, Size, Size)
   else
   begin
-    VirtualProtectEx(Process, MBI.BaseAddress, MBI.RegionSize,
-      PAGE_EXECUTE_READWRITE, OldProtect);
+    GetSystemInfo(SystemInfo);
+    PageMask := NativeUInt(SystemInfo.dwPageSize) - 1;
+    RegionEnd := NativeUInt(MBI.BaseAddress) + MBI.RegionSize;
+    ProtectStart := NativeUInt(Address) and not PageMask;
+    ProtectEnd := (NativeUInt(Address) + Size + PageMask) and not PageMask;
+    if ProtectEnd > RegionEnd then
+      ProtectEnd := RegionEnd;
+    if not VirtualProtectEx(Process, Pointer(ProtectStart),
+      ProtectEnd - ProtectStart, PAGE_EXECUTE_READWRITE, OldProtect) then Exit;
     try
       Result := WriteProcessMemory(Process, Address, InBuffer, Size, Size);
     finally
-      VirtualProtectEx(Process, MBI.BaseAddress, MBI.RegionSize,
-        OldProtect, OldProtect);
+      if not VirtualProtectEx(Process, Pointer(ProtectStart),
+        ProtectEnd - ProtectStart, OldProtect, OldProtect) then
+        Result := False;
     end;
   end;
 end;
@@ -565,15 +609,22 @@ begin
 end;
 
 function OpenProcessWithReconnect: THandle;
+
+  function TryOpenProcess: THandle;
+  begin
+    Result := OpenProcess(PROCESS_QUERY_INFORMATION or PROCESS_VM_READ or
+      PROCESS_VM_OPERATION, False, MemoryMapCore.PID);
+  end;
+
 begin
-  Result := OpenProcess(PROCESS_QUERY_INFORMATION or PROCESS_VM_READ,
-    False, MemoryMapCore.PID);
+  Result := TryOpenProcess;
   if Result = 0 then
   begin
+    {$IFNDEF UNIT_TEST}
     if dlgProcessMM.Reconnect then
-      Result := OpenProcess(PROCESS_QUERY_INFORMATION or PROCESS_VM_READ,
-        False, MemoryMapCore.PID)
-    else
+    {$ENDIF}
+      Result := TryOpenProcess;
+    if Result = 0 then
       RaiseLastOSError;
   end;
 end;
@@ -704,10 +755,10 @@ end;
 
 class operator TVersionInfo.GreaterThan(const A, B: TVersionInfo): Boolean;
 begin
-  Result := False;
-  if A.Major > B.Major then Exit(True);
-  if A.Minor > B.Minor then Exit(True);
-  if A.Release > B.Release then Exit(True);
+  if A.Major <> B.Major then Exit(A.Major > B.Major);
+  if A.Minor <> B.Minor then Exit(A.Minor > B.Minor);
+  if A.Release <> B.Release then Exit(A.Release > B.Release);
+  Result := A.Build > B.Build;
 end;
 
 function GetVersionInfo(var Info: TVersionInfo): Boolean;

@@ -50,6 +50,8 @@ object dlgStringsViewer: TdlgStringsViewer
     TreeOptions.MiscOptions = [toAcceptOLEDrop, toFullRepaintOnResize, toInitOnSave, toWheelPanning, toEditOnClick]
     TreeOptions.PaintOptions = [toHideFocusRect, toShowButtons, toShowDropmark, toShowRoot, toShowVertGridLines, toThemeAware, toUseBlendedImages, toUseBlendedSelection, toUseExplorerTheme]
     TreeOptions.SelectionOptions = [toFullRowSelect]
+    OnAfterCellPaint = lvStringsAfterCellPaint
+    OnBeforeItemErase = lvStringsBeforeItemErase
     OnDblClick = lvStringsDblClick
     OnGetText = lvStringsGetText
     OnHeaderClick = lvStringsHeaderClick
@@ -73,9 +75,14 @@ object dlgStringsViewer: TdlgStringsViewer
         Width = 300
       end
       item
+        Position = 2
+        Text = 'Section'
+        Width = 175
+      end
+      item
         MaxWidth = 15000
         MinWidth = 15
-        Position = 2
+        Position = 3
         Spacing = 5
         Text = 'Type'
         Width = 113
@@ -83,13 +90,14 @@ object dlgStringsViewer: TdlgStringsViewer
       item
         MaxWidth = 15000
         MinWidth = 15
-        Position = 3
+        Position = 4
         Spacing = 5
         Text = 'Data'
-        Width = 680
+        Width = 511
       end>
   end
   object pmCopy: TPopupMenu
+    OnPopup = pmCopyPopup
     Left = 32
     Top = 32
     object mnuGotoAddress: TMenuItem
@@ -97,6 +105,10 @@ object dlgStringsViewer: TdlgStringsViewer
       Default = True
       ShortCut = 13
       OnClick = mnuGotoAddressClick
+    end
+    object mnuReference: TMenuItem
+      Caption = 'mnuReference'
+      OnClick = mnuReferenceClick
     end
     object mnuOpenInExplorer: TMenuItem
       Caption = 'Open In Explorer'
@@ -116,14 +128,6 @@ object dlgStringsViewer: TdlgStringsViewer
     object mnuCopyLine: TMenuItem
       Caption = 'Copy Line'
       OnClick = mnuCopyLineClick
-    end
-    object mnuSeparator2: TMenuItem
-      Caption = '-'
-    end
-    object mnuNextMatch: TMenuItem
-      Caption = 'Next Match'
-      ShortCut = 114
-      OnClick = mnuNextMatchClick
     end
   end
 end

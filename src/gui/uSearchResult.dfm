@@ -18,6 +18,7 @@ object dlgSearchResult: TdlgSearchResult
   Position = poScreenCenter
   OnAfterMonitorDpiChanged = FormAfterMonitorDpiChanged
   OnClose = FormClose
+  OnDestroy = FormDestroy
   OnKeyPress = FormKeyPress
   PixelsPerInch = 144
   TextHeight = 21
@@ -31,10 +32,11 @@ object dlgSearchResult: TdlgSearchResult
     Margins.Right = 5
     Margins.Bottom = 5
     Align = alClient
+    OwnerDraw = True
     PopupMenu = pmPage
     TabOrder = 0
     OnChange = PageControlChange
-    ExplicitHeight = 617
+    OnDrawTab = PageControlDrawTab
   end
   object StatusBar: TStatusBar
     Left = 0
@@ -43,10 +45,11 @@ object dlgSearchResult: TdlgSearchResult
     Height = 19
     Panels = <
       item
-        Width = 33
+        Width = 150
+      end
+      item
+        Width = 50
       end>
-    ExplicitTop = 392
-    ExplicitWidth = 858
   end
   object pmViewer: TPopupMenu
     Left = 248
@@ -59,6 +62,27 @@ object dlgSearchResult: TdlgSearchResult
       Action = acOpenInExplorer
     end
     object N4: TMenuItem
+      Caption = '-'
+    end
+    object mnuMarkChangedInThisTab: TMenuItem
+      Action = acUpdatePrevious
+    end
+    object mnuKeepUnchangedInNewTab: TMenuItem
+      Action = acKeepUnchanged
+    end
+    object mnuKeepChangedInNewTab: TMenuItem
+      Action = acKeepChanges
+    end
+    object N5: TMenuItem
+      Caption = '-'
+    end
+    object Previos1: TMenuItem
+      Action = acPreviousPart
+    end
+    object Next1: TMenuItem
+      Action = acNextPart
+    end
+    object N6: TMenuItem
       Caption = '-'
     end
     object mnuCopyAddress: TMenuItem
@@ -122,10 +146,12 @@ object dlgSearchResult: TdlgSearchResult
     object acClose: TAction
       Caption = 'Close Page'
       OnExecute = acCloseExecute
+      OnUpdate = acCloseUpdate
     end
     object acCloseAll: TAction
       Caption = 'Close All'
       OnExecute = acCloseAllExecute
+      OnUpdate = acCloseUpdate
     end
     object acCloseLeft: TAction
       Caption = 'Close All to the Left'
@@ -145,6 +171,31 @@ object dlgSearchResult: TdlgSearchResult
     object acSaveToFile: TAction
       Caption = 'Save To File...'
       OnExecute = acSaveToFileExecute
+    end
+    object acNextPart: TAction
+      Caption = 'Next'
+      ShortCut = 16418
+      OnExecute = acNextPartExecute
+      OnUpdate = acNextPartUpdate
+    end
+    object acPreviousPart: TAction
+      Caption = 'Previous'
+      ShortCut = 16417
+      OnExecute = acPreviousPartExecute
+      OnUpdate = acPreviousPartUpdate
+    end
+    object acKeepChanges: TAction
+      Caption = 'Keep changed in new tab'
+      OnExecute = acKeepChangesExecute
+      OnUpdate = acKeepChangesUpdate
+    end
+    object acKeepUnchanged: TAction
+      Caption = 'Keep unchanged in new tab'
+      OnExecute = acKeepUnchangedExecute
+    end
+    object acUpdatePrevious: TAction
+      Caption = 'Mark changed in this tab'
+      OnExecute = acUpdatePreviousExecute
     end
   end
   object pmPage: TPopupMenu

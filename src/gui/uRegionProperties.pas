@@ -6,7 +6,7 @@
 //  * Purpose   : Dialog for displaying data at a specified address
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -76,6 +76,7 @@ type
     SelectAll1: TMenuItem;
     mnuTopMostWnd: TMenuItem;
     tmrAutoRefresh: TTimer;
+    mnuReference: TMenuItem;
     procedure FormClose(Sender: TObject; var Action: TCloseAction);
     procedure mnuCopyClick(Sender: TObject);
     procedure mnuRefreshClick(Sender: TObject);
@@ -94,21 +95,22 @@ type
       Shift: TShiftState; X, Y: Integer);
     procedure edPropertiesMouseUp(Sender: TObject; Button: TMouseButton;
       Shift: TShiftState; X, Y: Integer);
+    procedure mnuReferenceClick(Sender: TObject);
   private
-    ACloseAction: TCloseAction;
-    Process: THandle;
-    CurerntAddr: Pointer;
-    SelectedAddr: ULONG_PTR;
-    ShowAsDisassembly: Boolean;
-    DAsmMode: TDasmMode;
-    DisassemblyModeInited: Boolean;
+    FCloseAction: TCloseAction;
+    FProcess: THandle;
+    FCurerntAddr: Pointer;
+    FSelectedAddr: ULONG_PTR;
+    FShowAsDisassembly: Boolean;
+    FDAsmMode: TDasmMode;
+    FDisassemblyModeInited: Boolean;
     procedure Add(const Value: string); overload;
     procedure Add(AFunc: TDumpFunc; Process: THandle; Address: Pointer); overload;
     procedure DropActivePtr;
     procedure RefreshData;
     procedure StartQuery(Value: Pointer);
     procedure ShowInfoFromMBI(Process: THandle;
-      MBI: TMemoryBasicInformation; Address: Pointer; var ACaption: string);
+      const MBI: TMemoryBasicInformation; Address: Pointer; var ACaption: string);
   public
     function GetSelectedAddr: ULONG_PTR;
     procedure ShowPropertyAtAddr(Value: Pointer);
@@ -123,7 +125,9 @@ implementation
 uses
   uUtils,
   uSettings,
-  uDisplayUtils;
+  uDisplayUtils,
+  uFindData,
+  uSearchEngine;
 
 const
   DefCaption = '(%d) Process Memory Map - Region Properties [0x%x]';
@@ -149,7 +153,12 @@ begin
     on E: Exception do
       Value := Value + sLineBreak + E.ClassName + ': ' + E.Message;
   end;
-  edProperties.Lines.Add(Value);
+  try
+    edProperties.Lines.Add(Value);
+  except
+    if edProperties.Lines.Count = 0 then
+      raise;
+  end;
 end;
 
 procedure TdlgRegionProps.DropActivePtr;
@@ -185,7 +194,7 @@ begin
   Dec(TotalCounter);
   if TotalCounter = 0 then
     ShowCounter := 0;
-  Action := ACloseAction;
+  Action := FCloseAction;
 end;
 
 procedure TdlgRegionProps.FormCreate(Sender: TObject);
@@ -211,10 +220,10 @@ function TdlgRegionProps.GetSelectedAddr: ULONG_PTR;
 var
   HexAddr: Int64;
 begin
-  SelectedAddr := 0;
+  FSelectedAddr := 0;
   if HexValueToInt64(edProperties.SelText, HexAddr) then
-    SelectedAddr := ULONG_PTR(HexAddr);
-  if SelectedAddr = 0 then
+    FSelectedAddr := ULONG_PTR(HexAddr);
+  if FSelectedAddr = 0 then
   begin
     var S := Trim(edProperties.SelText);
     var StartText := Pos('/', S);
@@ -225,9 +234,9 @@ begin
         S[1] := ' ';
       S := Trim(S);
     end;
-    SelectedAddr := MemoryMapCore.DebugMapData.GetAddrFromDescription(S);
+    FSelectedAddr := MemoryMapCore.DebugMapData.GetAddrFromDescription(S);
   end;
-  Result := SelectedAddr;
+  Result := FSelectedAddr;
 end;
 
 procedure TdlgRegionProps.mnuCopyClick(Sender: TObject);
@@ -237,16 +246,26 @@ end;
 
 procedure TdlgRegionProps.mnuGotoAddressClick(Sender: TObject);
 begin
-  if SelectedAddr <> 0 then
+  if FSelectedAddr <> 0 then
   begin
     dlgRegionProps := TdlgRegionProps.Create(Application);
-    dlgRegionProps.ShowPropertyAtAddr(Pointer(SelectedAddr));
+    dlgRegionProps.ShowPropertyAtAddr(Pointer(FSelectedAddr));
   end;
 end;
 
 procedure TdlgRegionProps.mnuPopupPopup(Sender: TObject);
 begin
   mnuGotoAddress.Enabled := GetSelectedAddr <> 0;
+  mnuReference.Visible := mnuGotoAddress.Enabled;
+  if mnuReference.Visible then
+    mnuReference.Caption := 'Search Reference to ' + IntToHex(FSelectedAddr, 1);
+end;
+
+procedure TdlgRegionProps.mnuReferenceClick(Sender: TObject);
+begin
+  if dlgFindData = nil then
+    dlgFindData := TdlgFindData.Create(Application);
+  dlgFindData.StartSearch(IntToHex(FSelectedAddr, 1), stAddrRef);
 end;
 
 procedure TdlgRegionProps.mnuRefreshClick(Sender: TObject);
@@ -256,11 +275,11 @@ end;
 
 procedure TdlgRegionProps.mnuShowAsDisassemblyClick(Sender: TObject);
 begin
-  ShowAsDisassembly := mnuShowAsDisassembly.Checked;
+  FShowAsDisassembly := mnuShowAsDisassembly.Checked;
   edProperties.Lines.BeginUpdate;
   try
     edProperties.Lines.Clear;
-    StartQuery(CurerntAddr);
+    StartQuery(FCurerntAddr);
   finally
     edProperties.Lines.EndUpdate;;
   end;
@@ -285,7 +304,7 @@ begin
     SelS := edProperties.SelStart;
     SelE := edProperties.SelLength;
     edProperties.Lines.Clear;
-    StartQuery(CurerntAddr);
+    StartQuery(FCurerntAddr);
     SendMessage(edProperties.Handle, EM_LINESCROLL, 0, ThumbPos);
     if SelE <> 0 then
       SendMessage(edProperties.Handle, EM_SETSEL, SelS, SelS + SelE);
@@ -300,17 +319,12 @@ begin
 end;
 
 procedure TdlgRegionProps.ShowInfoFromMBI(Process: THandle;
-  MBI: TMemoryBasicInformation; Address: Pointer; var ACaption: string);
+  const MBI: TMemoryBasicInformation; Address: Pointer; var ACaption: string);
 var
-  OwnerName: array [0..MAX_PATH - 1] of Char;
-  Path, DescriptionAtAddr: string;
   Workset: TWorkset;
   Shared: Boolean;
   SharedCount: Byte;
-  Index: Integer;
-  Section: TImageSectionHeaderEx;
-  AddrRva: Cardinal;
-  KnownTypes: TSymbolDataTypes;
+  AddrInfo: TAddrInfo;
 begin
   SetCurrentModuleName('');
   Add('AllocationBase: ' + UInt64ToStr(ULONG_PTR(MBI.AllocationBase)));
@@ -327,53 +341,39 @@ begin
   end;
   Add('Shared: ' + BoolToStr(Shared, True));
   Add('Shared count: ' + IntToStr(SharedCount));
-  if GetMappedFileName(Process, MBI.AllocationBase,
-    @OwnerName[0], MAX_PATH) > 0 then
+
+  if CollectAddrInfo(Address, AddrInfo) then
   begin
-    Path := NormalizePath(string(OwnerName));
-    ACaption := ACaption + ' "' + ExtractFileName(Path) + '"';
-    Add('Mapped file: ' + Path);
-    if CheckPEImage(Process, MBI.AllocationBase) then
+    if AddrInfo.Area <> '' then
+      Add(Format('Area: %s', [AddrInfo.Area]));
+    if AddrInfo.MappedFilePath <> '' then
     begin
-      Index := RawScannerCore.Modules.GetModule(ULONG64(MBI.AllocationBase));
-      if Index < 0 then
-        Add(' -> No Executable PE Image!!!')
-      else
+      ACaption := ACaption + ' "' + ExtractFileName(AddrInfo.MappedFilePath) + '"';
+      Add('Mapped file: ' + AddrInfo.MappedFilePath);
+      if AddrInfo.IsExecutable then
       begin
-        SetCurrentModuleName(ExtractFileName(Path));
-        DescriptionAtAddr := '';
-        if RawScannerCore.Modules.Items[Index].SectionAtAddr(ULONG_PTR(Address), Section) then
-          DescriptionAtAddr := 'Section: ' + Section.DisplayName +
-            ', size: ' + SizeToStr2(Section.SizeOfRawData);
-        AddrRva := RawScannerCore.Modules.Items[Index].VaToRva(ULONG_PTR(Address));
-        Index := RawScannerCore.Modules.Items[Index].DirectoryIndexFromRva(AddrRva);
-        if Index >= 0 then
+        SetCurrentModuleName(ExtractFileName(AddrInfo.MappedFilePath));
+        if AddrInfo.SectionName <> '' then
+          Add(Format('Section: %s, size: %s', [AddrInfo.SectionName, SizeToStr2(AddrInfo.SectionSize)]));
+        if AddrInfo.DirectoryName <> '' then
+          Add(Format('Directory: %s', [AddrInfo.DirectoryName]));
+        if AddrInfo.FuncName <> '' then
         begin
-          if DescriptionAtAddr <> '' then
-            DescriptionAtAddr := DescriptionAtAddr + ', ';
-          DescriptionAtAddr := DescriptionAtAddr + 'Directory: ' + DataDirectoriesName[Index];
+          if AddrInfo.FuncOffset = 0 then
+            Add(Format('Function: %s', [AddrInfo.FuncName]))
+          else
+            Add(Format('Function: %s+0x%X', [AddrInfo.FuncName, AddrInfo.FuncOffset]));
         end;
-        if DescriptionAtAddr <> '' then
-          Add(DescriptionAtAddr);
-      end;
-    end;
-    DescriptionAtAddr :=
-      MemoryMapCore.DebugMapData.GetDescriptionAtAddrWithOffset(ULONG_PTR(Address),
-      Path);
-    if DescriptionAtAddr <> '' then
-      Add('Function: ' + DescriptionAtAddr)
-    else
-    begin
-      DescriptionAtAddr := GetAddrDescription(ULONG_PTR(Address), stExport, KnownTypes, True, True);
-      if DescriptionAtAddr <> '' then
-        Add('Function: ' + DescriptionAtAddr);
+      end
+      else
+        Add(' -> No Executable PE Image!!!');
     end;
   end;
 end;
 
 procedure TdlgRegionProps.ShowPropertyAtAddr(Value: Pointer);
 begin
-  ACloseAction := caFree;
+  FCloseAction := caFree;
   StartQuery(Value);
   Show;
 end;
@@ -393,24 +393,24 @@ const
       tiTEB:
       begin
         {$IFDEF WIN32}
-        Add(DumpThread32, Process, Value);
+        Add(DumpThread32, FProcess, Value);
         {$ELSE}
         if Use32AddrMode then
-          Add(DumpThread32, Process, Value)
+          Add(DumpThread32, FProcess, Value)
         else
-          Add(DumpThread64 ,Process, Value);
+          Add(DumpThread64 ,FProcess, Value);
         {$ENDIF}
         Result := True;
       end;
       tiOleTlsData:
       begin
         {$IFDEF WIN32}
-        Add(DumpOleTlsData32, Process, Value);
+        Add(DumpOleTlsData32, FProcess, Value);
         {$ELSE}
         if Use32AddrMode then
-          Add(DumpOleTlsData32, Process, Value)
+          Add(DumpOleTlsData32, FProcess, Value)
         else
-          Add(DumpOleTlsData64, Process, Value);
+          Add(DumpOleTlsData64, FProcess, Value);
         {$ENDIF}
         Result := True;
       end;
@@ -432,9 +432,9 @@ var
   Dasm64Mode: Boolean;
   ACaption: string;
 begin
-  CurerntAddr := Value;
+  FCurerntAddr := Value;
   ProcessLock := nil;
-  Process := OpenProcessWithReconnect;
+  FProcess := OpenProcessWithReconnect;
   try
     ACaption := Format(DefCaption, [ShowCounter, ULONG_PTR(Value)]);
     edProperties.Lines.Add('Info at address: ' + UInt64ToStr(ULONG_PTR(Value)));
@@ -442,7 +442,7 @@ begin
       ProcessLock := SuspendProcess(MemoryMapCore.PID);
     try
       dwLength := SizeOf(TMemoryBasicInformation);
-      if VirtualQueryEx(Process,
+      if VirtualQueryEx(FProcess,
         Pointer(Value), MBI, dwLength) <> dwLength then
       begin
         if GetLastError = ERROR_INVALID_PARAMETER then
@@ -450,26 +450,26 @@ begin
         RaiseLastOSError;
       end;
 
-      if not DisassemblyModeInited then
+      if not FDisassemblyModeInited then
       begin
         case MBI.Protect of
           PAGE_EXECUTE,
           PAGE_EXECUTE_READ,
           PAGE_EXECUTE_READWRITE,
           PAGE_EXECUTE_WRITECOPY:
-            ShowAsDisassembly := True;
+            FShowAsDisassembly := True;
         else
-          ShowAsDisassembly := False;
+          FShowAsDisassembly := False;
         end;
-        DisassemblyModeInited := True;
+        FDisassemblyModeInited := True;
       end;
-      mnuShowAsDisassembly.Checked := ShowAsDisassembly;
+      mnuShowAsDisassembly.Checked := FShowAsDisassembly;
 
-      ShowInfoFromMBI(Process, MBI, Value, ACaption);
+      ShowInfoFromMBI(FProcess, MBI, Value, ACaption);
 
-      if ShowAsDisassembly then
+      if FShowAsDisassembly then
       begin
-        Add(Disassembly(Process, Value, DAsmMode, Dasm64Mode));
+        Add(Disassembly(FProcess, Value, FDAsmMode, Dasm64Mode));
         ACaption := ACaption + ' Mode: ' + DAsmModeStr[Dasm64Mode];
         Exit;
       end;
@@ -478,7 +478,7 @@ begin
 
       if Value = KUSER_SHARED_DATA_ADDR then
       begin
-        Add(DumpKUserSharedData, Process, Value);
+        Add(DumpKUserSharedData, FProcess, Value);
         ACaption := ACaption + ' KUSER_SHARED_DATA';
         Exit;
       end;
@@ -486,7 +486,7 @@ begin
       {$IFDEF WIN64}
       if Value = MemoryMapCore.PebWow64BaseAddress then
       begin
-        Add(DumpPEB32, Process, Value);
+        Add(DumpPEB32, FProcess, Value);
         ACaption := ACaption + ' PebWow64';
         Exit;
       end;
@@ -495,18 +495,18 @@ begin
       if Value = MemoryMapCore.PebBaseAddress then
       begin
         {$IFDEF WIN32}
-        Add(DumpPEB32 ,Process, Value);
+        Add(DumpPEB32 ,FProcess, Value);
         ACaption := ACaption + ' Peb32';
         {$ELSE}
-        Add(DumpPEB64, Process, Value);
+        Add(DumpPEB64, FProcess, Value);
         ACaption := ACaption + ' Peb64';
         {$ENDIF}
         Exit;
       end;
 
-      if CheckPEImage(Process, Value) then
+      if CheckPEImage(FProcess, Value) then
       begin
-        Add(DumpPEHeader, Process, Value);
+        Add(DumpPEHeader, FProcess, Value);
         Exit;
       end;
 
@@ -542,7 +542,7 @@ begin
       {$IFDEF WIN64}
       if Value = Pointer(MemoryMapCore.PEBWow64.ProcessParameters) then
       begin
-        Add(DumpProcessParameters32, Process, Value);
+        Add(DumpProcessParameters32, FProcess, Value);
         ACaption := ACaption + ' ProcessParameters32';
         Exit;
       end;
@@ -551,16 +551,16 @@ begin
       if Value = MemoryMapCore.PEB.ProcessParameters then
       begin
         {$IFDEF WIN32}
-        Add(DumpProcessParameters32, Process, Value);
+        Add(DumpProcessParameters32, FProcess, Value);
         ACaption := ACaption + ' ProcessParameters32';
         {$ELSE}
-        Add(DumpProcessParameters64, Process, Value);
+        Add(DumpProcessParameters64, FProcess, Value);
         ACaption := ACaption + ' ProcessParameters64';
         {$ENDIF}
         Exit;
       end;
 
-      Add(DumpMemory, Process, Value);
+      Add(DumpMemory, FProcess, Value);
     finally
       Caption := ACaption;
       edProperties.SelStart := 0;
@@ -568,7 +568,7 @@ begin
         ResumeProcess(ProcessLock);
     end;
   finally
-    CloseHandle(Process);
+    CloseHandle(FProcess);
   end;
 end;
 
@@ -587,15 +587,15 @@ var
   NewDAsmMode: TDasmMode;
 begin
   NewDAsmMode := TDasmMode(TMenuItem(Sender).Tag);
-  if DAsmMode = NewDAsmMode then Exit;
-  DAsmMode := NewDAsmMode;
+  if FDAsmMode = NewDAsmMode then Exit;
+  FDAsmMode := NewDAsmMode;
   TMenuItem(Sender).Checked := True;
   if mnuShowAsDisassembly.Checked then
   begin
     edProperties.Lines.BeginUpdate;
     try
       edProperties.Lines.Clear;
-      StartQuery(CurerntAddr);
+      StartQuery(FCurerntAddr);
     finally
       edProperties.Lines.EndUpdate;;
     end;

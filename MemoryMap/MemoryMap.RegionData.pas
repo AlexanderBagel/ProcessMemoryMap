@@ -6,7 +6,7 @@
 //  * Purpose   : The class stores information about the region
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.4.41
+//  * Version   : 1.4.42
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -85,7 +85,7 @@ type
     FTotalRegionSize: NativeUInt;
     FHeap: THeapData;
     FThread: TThreadData;
-    FPEBData: TSystemData;
+    FSystemData: TSystemData;
     FSection: TSection;
     FContains: TList<TContainItem>;
     FDirectories: TList<TDirectory>;
@@ -97,19 +97,19 @@ type
     procedure IncTotalRegionSize(Value: NativeUInt);
     procedure IncTotalHeapSize(Value: NativeUInt);
     procedure SetRegionType(Value: TRegionType);
-    procedure SetMBI(Value: TMemoryBasicInformation);
+    procedure SetMBI(const Value: TMemoryBasicInformation);
     procedure SetMBIRegionSize(Value: SIZE_T);
-    procedure SetDetails(Value: string);
+    procedure SetDetails(const Value: string);
     procedure SetRegionVisible(Value: Boolean);
     procedure SetTotalRegionSize(Value: NativeUInt);
-    procedure SetParent(Value: TRegionData);
-    procedure SetHeap(Value: THeapData);
-    procedure SetThread(Value: TThreadData);
+    procedure SetParent(const Value: TRegionData);
+    procedure SetHeap(const Value: THeapData);
+    procedure SetThread(const Value: TThreadData);
     procedure SetThreadIDAndWow(Value: Integer; Wow64: Boolean);
-    procedure SetPEBData(Value: TSystemData);
-    procedure SetSection(Value: TSection);
-    procedure SetShared(const Value: Boolean);
-    procedure SetSharedCount(const Value: Integer);
+    procedure SetSection(const Value: TSection);
+    procedure SetSystemData(const Value: TSystemData);
+    procedure SetShared(Value: Boolean);
+    procedure SetSharedCount(Value: Integer);
     procedure SetFiltered(Value: Boolean);
   protected
     procedure InitFromString(const Value: string);
@@ -126,7 +126,7 @@ type
     property TotalRegionSize: NativeUInt read FTotalRegionSize;
     property Heap: THeapData read FHeap;
     property Thread: TThreadData read FThread;
-    property SystemData: TSystemData read FPEBData;
+    property SystemData: TSystemData read FSystemData;
     property Section: TSection read FSection;
     property Shared: Boolean read FShared;
     property SharedCount: Integer read FSharedCount;
@@ -215,7 +215,7 @@ var
     S.Add(BoolToStr(Value.Wow64));
   end;
 
-  procedure AddPEBData(Value: TSystemData);
+  procedure AddSystemData(Value: TSystemData);
   begin
     AddString(string(Value.Description));
     S.Add(IntToStr(ULONG_PTR(Value.Address)));
@@ -238,7 +238,7 @@ begin
     S.Add(IntToStr(TotalRegionSize));
     AddHeapData(Heap);
     AddThreadData(Thread);
-    AddPEBData(SystemData);
+    AddSystemData(SystemData);
     AddString(string(Section.Caption));
     S.Add(IntToStr(Section.Address));
     S.Add(IntToStr(Section.Size));
@@ -267,7 +267,7 @@ begin
       case CI.ItemType of
         itHeapBlock: AddHeapData(CI.Heap);
         itThreadData: AddThreadData(CI.ThreadData);
-        itSystem: AddPEBData(CI.System);
+        itSystem: AddSystemData(CI.System);
       end;
     end;
     S.Delimiter := #9;
@@ -331,7 +331,7 @@ var
     Result.Wow64 := StrToBool(NextValue);
   end;
 
-  function GetPEBData: TSystemData;
+  function GetSystemData: TSystemData;
   begin
     Result.Description := ShortString(ShortString(Trim(NextValue)));
     Result.Address := Pointer(StrToInt64(NextValue));
@@ -358,7 +358,7 @@ begin
     FTotalRegionSize := StrToInt64(NextValue);
     FHeap := GetHeapData;
     FThread := GetThreadData;
-    FPEBData := GetPEBData;
+    FSystemData := GetSystemData;
     FSection.Caption := ShortString(ShortString(Trim(NextValue)));
     FSection.Address := StrToInt64(NextValue);
     FSection.Size := StrToInt64(NextValue);
@@ -381,7 +381,7 @@ begin
       case CI.ItemType of
         itHeapBlock: CI.Heap := GetHeapData;
         itThreadData: CI.ThreadData := GetThreadData;
-        itSystem: CI.System := GetPEBData;
+        itSystem: CI.System := GetSystemData;
       end;
       Contains.Add(CI);
     end;
@@ -390,12 +390,12 @@ begin
   end;
 end;
 
-procedure TRegionData.SetHeap(Value: THeapData);
+procedure TRegionData.SetHeap(const Value: THeapData);
 begin
   FHeap := Value;
 end;
 
-procedure TRegionData.SetDetails(Value: string);
+procedure TRegionData.SetDetails(const Value: string);
 begin
   FDetails := Value;
 end;
@@ -405,7 +405,7 @@ begin
   FFiltered := Value;
 end;
 
-procedure TRegionData.SetMBI(Value: TMemoryBasicInformation);
+procedure TRegionData.SetMBI(const Value: TMemoryBasicInformation);
 begin
   FMBI := Value;
   FTotalRegionSize := Value.RegionSize;
@@ -421,14 +421,9 @@ begin
   FRegionType := Value;
 end;
 
-procedure TRegionData.SetParent(Value: TRegionData);
+procedure TRegionData.SetParent(const Value: TRegionData);
 begin
   FParent := Value;
-end;
-
-procedure TRegionData.SetPEBData(Value: TSystemData);
-begin
-  FPEBData := Value;
 end;
 
 procedure TRegionData.SetRegionVisible(Value: Boolean);
@@ -436,22 +431,27 @@ begin
   FRegionVisible := Value;
 end;
 
-procedure TRegionData.SetSection(Value: TSection);
+procedure TRegionData.SetSection(const Value: TSection);
 begin
   FSection := Value;
 end;
 
-procedure TRegionData.SetShared(const Value: Boolean);
+procedure TRegionData.SetShared(Value: Boolean);
 begin
   FShared := Value;
 end;
 
-procedure TRegionData.SetSharedCount(const Value: Integer);
+procedure TRegionData.SetSharedCount(Value: Integer);
 begin
   FSharedCount := Value;
 end;
 
-procedure TRegionData.SetThread(Value: TThreadData);
+procedure TRegionData.SetSystemData(const Value: TSystemData);
+begin
+  FSystemData := Value;
+end;
+
+procedure TRegionData.SetThread(const Value: TThreadData);
 begin
   FThread := Value;
 end;

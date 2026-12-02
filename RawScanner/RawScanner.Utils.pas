@@ -6,7 +6,7 @@
 //  * Purpose   : A set of utility methods common to the RawScanner modules.
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.2.30
+//  * Version   : 1.2.31
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -44,6 +44,9 @@ uses
   PsApi,
   ImageHlp,
   StrUtils,
+  SyncObjs,
+  Generics.Collections,
+  Math,
   RawScanner.Types,
   RawScanner.Elf,
   RawScanner.Wow64,
@@ -72,6 +75,107 @@ type
   TBinaryImageType = (bitUnknown, bitPe, bitElf, bitCoff, bitRes);
 
   function GetBinaryImageType(AStream: TStream): TBinaryImageType;
+
+type
+  TJobContinueState = (jcsRun, jcsPause, jcsCancel);
+
+  TWorkerExitEvent = procedure of object;
+
+  TJobRunEvent<T> = procedure(const Job: T) of object;
+
+  TJobExecuteEvent<T> = procedure(Sender: TObject; const Job: T) of object;
+
+  TJobDoneEvent<T> = procedure(Sender: TObject; const Job: T;
+    const Error: string) of object;
+
+  ILifeToken = interface
+    ['{6C1F0B7A-5E0D-4B9C-9A57-3C2E4F1D8A10}']
+    function GetAlive: Boolean;
+    procedure Kill;
+  end;
+
+  TLifeToken = class(TInterfacedObject, ILifeToken)
+  strict private
+    FAlive: Boolean;
+  public
+    constructor Create;
+    function GetAlive: Boolean;
+    procedure Kill;
+  end;
+
+  { TJobQueue<T> }
+
+  TJobQueue<T> = class
+  strict private
+    FItems: TQueue<T>;
+    FLock: TCriticalSection;
+    FEvent: TEvent;
+    FState: TJobContinueState;
+    function GetState: TJobContinueState;
+    function GetCount: Integer;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure Push(const Job: T);
+    function Pop(out Job: T): Boolean;
+    procedure Clear;
+    procedure Pause;
+    procedure Resume;
+    function Stop: Integer;
+    property Count: Integer read GetCount;
+    property State: TJobContinueState read GetState;
+  end;
+
+  { TJobWorkerThread<T> }
+
+  TJobWorkerThread<T> = class(TThread)
+  strict private
+    FQueue: TJobQueue<T>;
+    FOnRun: TJobRunEvent<T>;
+    FOnExit: TWorkerExitEvent;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(AQueue: TJobQueue<T>; AOnRun: TJobRunEvent<T>;
+      AOnExit: TWorkerExitEvent);
+  end;
+
+  { TJobPool<T> }
+
+  TJobPool<T> = class
+  strict private
+    FJobs: TJobQueue<T>;
+    FWorkers: TArray<TJobWorkerThread<T>>;
+    FLife: ILifeToken;
+    FActiveWorkers, FTotal, FDone: Integer;
+    FStopped: Boolean;
+    FOnJobDone: TJobDoneEvent<T>;
+    FOnBatchDone: TNotifyEvent;
+    FOnStopped: TNotifyEvent;
+    function GetContinueState: TJobContinueState;
+    function GetPending: Integer;
+    procedure ExecuteJob(const Job: T);
+    function MakeJobDoneProc(const Job: T; const AError: string): TProc;
+    procedure WorkerFinished;
+  protected
+    procedure RunJob(const Job: T); virtual; abstract;
+    procedure QueueToMain(const Proc: TProc);
+  public
+    constructor Create(AWorkerCount: Integer); virtual;
+    destructor Destroy; override;
+    procedure Push(const Job: T);
+    procedure Pause;
+    procedure Resume;
+    procedure Stop;
+    property ContinueState: TJobContinueState read GetContinueState;
+    property Stopped: Boolean read FStopped;
+    property Total: Integer read FTotal;
+    property Done: Integer read FDone;
+    property Pending: Integer read GetPending;
+    property OnJobDone: TJobDoneEvent<T> read FOnJobDone write FOnJobDone;
+    property OnBatchDone: TNotifyEvent read FOnBatchDone write FOnBatchDone;
+    property OnStopped: TNotifyEvent read FOnStopped write FOnStopped;
+  end;
 
 implementation
 
@@ -532,6 +636,305 @@ begin
   finally
    AStream.Position := StartPos
   end;
+end;
+
+{ TJobQueue<T> }
+
+constructor TJobQueue<T>.Create;
+begin
+  inherited Create;
+  FItems := TQueue<T>.Create;
+  FLock := TCriticalSection.Create;
+  FEvent := TEvent.Create(nil, True, False, '');
+  FState := jcsRun;
+end;
+
+destructor TJobQueue<T>.Destroy;
+begin
+  FEvent.Free;
+  FLock.Free;
+  FItems.Free;
+  inherited;
+end;
+
+procedure TJobQueue<T>.Clear;
+begin
+  FLock.Enter;
+  try
+    FItems.Clear;
+    FEvent.ResetEvent;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TJobQueue<T>.GetCount: Integer;
+begin
+  FLock.Enter;
+  try
+    Result := FItems.Count;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TJobQueue<T>.GetState: TJobContinueState;
+begin
+  FLock.Enter;
+  try
+    Result := FState;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TJobQueue<T>.Pause;
+begin
+  FLock.Enter;
+  try
+    if FState = jcsRun then
+    begin
+      FState := jcsPause;
+      FEvent.ResetEvent;
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TJobQueue<T>.Pop(out Job: T): Boolean;
+begin
+  while True do
+  begin
+    FLock.Enter;
+    try
+      case FState of
+        jcsRun:
+          if FItems.Count > 0 then
+          begin
+            Job := FItems.Dequeue;
+            Exit(True);
+          end
+          else
+            FEvent.ResetEvent;
+        jcsPause:
+          FEvent.ResetEvent;
+        jcsCancel:
+          Exit(False);
+      end;
+    finally
+      FLock.Leave;
+    end;
+    FEvent.WaitFor(INFINITE);
+  end;
+end;
+
+procedure TJobQueue<T>.Push(const Job: T);
+begin
+  FLock.Enter;
+  try
+    FItems.Enqueue(Job);
+    if FState = jcsRun then
+      FEvent.SetEvent;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+procedure TJobQueue<T>.Resume;
+begin
+  FLock.Enter;
+  try
+    if FState = jcsPause then
+    begin
+      FState := jcsRun;
+      FEvent.SetEvent;
+    end;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+function TJobQueue<T>.Stop: Integer;
+begin
+  FLock.Enter;
+  try
+    Result := FItems.Count;
+    FItems.Clear;
+    FState := jcsCancel;
+    FEvent.SetEvent;
+  finally
+    FLock.Leave;
+  end;
+end;
+
+{ TJobWorkerThread<T> }
+
+constructor TJobWorkerThread<T>.Create(AQueue: TJobQueue<T>;
+  AOnRun: TJobRunEvent<T>; AOnExit: TWorkerExitEvent);
+begin
+  inherited Create(True);
+  FreeOnTerminate := False;
+  FQueue := AQueue;
+  FOnRun := AOnRun;
+  FOnExit := AOnExit;
+end;
+
+procedure TJobWorkerThread<T>.Execute;
+var
+  Job: T;
+begin
+  TThread.NameThreadForDebugging('TJobWorkerThread');
+  try
+    while not Terminated and FQueue.Pop(Job) do
+      FOnRun(Job);
+  finally
+    if Assigned(FOnExit) then
+      FOnExit;
+  end;
+end;
+
+{ TLifeToken }
+
+constructor TLifeToken.Create;
+begin
+  inherited Create;
+  FAlive := True;
+end;
+
+function TLifeToken.GetAlive: Boolean;
+begin
+  Result := FAlive;
+end;
+
+procedure TLifeToken.Kill;
+begin
+  FAlive := False;
+end;
+
+{ TJobPool<T> }
+
+constructor TJobPool<T>.Create(AWorkerCount: Integer);
+var
+  I: Integer;
+begin
+  inherited Create;
+  if AWorkerCount <= 0 then
+    AWorkerCount := Max(1, CPUCount);
+  FLife := TLifeToken.Create;
+  FJobs := TJobQueue<T>.Create;
+  FActiveWorkers := AWorkerCount;
+  SetLength(FWorkers, AWorkerCount);
+  for I := 0 to AWorkerCount - 1 do
+    FWorkers[I] := TJobWorkerThread<T>.Create(FJobs, ExecuteJob, WorkerFinished);
+  for I := 0 to AWorkerCount - 1 do
+    FWorkers[I].Start;
+end;
+
+destructor TJobPool<T>.Destroy;
+var
+  Worker: TJobWorkerThread<T>;
+begin
+  FLife.Kill;
+  FStopped := True;
+  FJobs.Stop;
+  for Worker in FWorkers do
+    Worker.WaitFor;
+  for Worker in FWorkers do
+    Worker.Free;
+  FJobs.Free;
+  inherited;
+end;
+
+procedure TJobPool<T>.ExecuteJob(const Job: T);
+var
+  Error: string;
+begin
+  Error := '';
+  try
+    RunJob(Job);
+  except
+    on E: Exception do
+      Error := E.ClassName + ': ' + E.Message;
+  end;
+  QueueToMain(MakeJobDoneProc(Job, Error));
+end;
+
+function TJobPool<T>.GetContinueState: TJobContinueState;
+begin
+  Result := FJobs.State;
+end;
+
+function TJobPool<T>.GetPending: Integer;
+begin
+  Result := FJobs.Count;
+end;
+
+function TJobPool<T>.MakeJobDoneProc(const Job: T; const AError: string): TProc;
+begin
+  Result := procedure
+  begin
+    Inc(FDone);
+    try
+      if Assigned(FOnJobDone) then
+        FOnJobDone(Self, Job, AError);
+    finally
+      if (FDone >= Total) and Assigned(FOnBatchDone) then
+        FOnBatchDone(Self);
+    end;
+  end;
+end;
+
+procedure TJobPool<T>.Pause;
+begin
+  if FStopped then Exit;
+  FJobs.Pause;
+end;
+
+procedure TJobPool<T>.Push(const Job: T);
+begin
+  if FStopped then Exit;
+  Inc(FTotal);
+  FJobs.Push(Job);
+end;
+
+procedure TJobPool<T>.QueueToMain(const Proc: TProc);
+var
+  Life: ILifeToken;
+begin
+  Life := FLife;
+  TThread.Queue(nil, procedure
+  begin
+    if Life.GetAlive then
+      Proc();
+  end);
+end;
+
+procedure TJobPool<T>.Resume;
+begin
+  if FStopped then Exit;
+  FJobs.Resume;
+end;
+
+procedure TJobPool<T>.Stop;
+var
+  Dropped: Integer;
+begin
+  if FStopped then Exit;
+  FStopped := True;
+  Dropped := FJobs.Stop;
+  if Dropped > 0 then
+    Dec(FTotal, Dropped);
+end;
+
+procedure TJobPool<T>.WorkerFinished;
+begin
+  if TInterlocked.Decrement(FActiveWorkers) = 0 then
+    QueueToMain(procedure
+    begin
+      if Assigned(FOnStopped) then
+        FOnStopped(Self);
+    end);
 end;
 
 end.

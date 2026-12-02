@@ -1,6 +1,6 @@
 #define VER_MAJOR 1
 #define VER_MINOR 7
-#define VER_RELEASE 54
+#define VER_RELEASE 55
 #ifndef VER_BUILD
     #define VER_BUILD 0
 #endif

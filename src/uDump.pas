@@ -6,7 +6,7 @@
 //  * Purpose   : Helper unit for dumping process memory
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -64,6 +64,7 @@ var
   dwLength: Cardinal;
   F: TFileStream;
 begin
+  Result := 0;
   ProcessLock := nil;
   Process := OpenProcessWithReconnect;
   try
@@ -80,7 +81,7 @@ begin
       end;
       SetLength(Buff, Size);
       if ReadProcessData(Process, Address, @Buff[0], Size,
-        Dummy, rcReadAllwais) then
+        Dummy, rcReadAllwais) and (Size > 0) then
       begin
         F := TFileStream.Create(FileName, fmCreate);
         try
@@ -88,8 +89,8 @@ begin
         finally
           F.Free;
         end;
+        Result := Size;
       end;
-      Result := Size;
     finally
       if Settings.SuspendProcess then
         ResumeProcess(ProcessLock);

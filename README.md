@@ -47,16 +47,16 @@ The project is built with Delphi 13.1 Florence in "Win32/Release" mode; the 64-b
 ProcessMemoryMap has not been tested with older versions of Delphi, and compatibility is not guaranteed.
 
 ### Internal framework versions:
-* MemoryMap Core - 1.4.40
-* RawScanner Core - 1.2.29
-* FWZip - 2.0.11
-* Hex View Project - 2.0.16
+* MemoryMap Core - 1.4.42
+* RawScanner Core - 1.2.31
+* FWZip - 2.0.15
+* Hex View Project - 2.0.17
 * Distorm - 3.5.3
 * Image32 library - 4.9
 
 ### RoadMap
 
-* optimization of the search engine, search for changes in previously found blocks
+* development of a new disassembler engine
 * development of a template engine for displaying arbitrary structures
 * migration of all currently supported structures to the template engine
 * migration of hex dumps and the disassembler to FWHexView
@@ -68,6 +68,23 @@ ProcessMemoryMap has not been tested with older versions of Delphi, and compatib
 * support for JclDebug debug information (possibly as a plugin)
 
 ### Change history:
+
+#### 1.7.55 from 02.12.2026
+* The search engine has been reworked, the search is now multithreaded
+* By default the search now runs in three modes: readable pages, read/write pages, and a new mode - executable pages
+* Added a mode for searching within the found results
+* Added a mode for searching references to a string address
+* Added output of the _CLIENTINFO structure fields to the TEB
+* The Desktop Heap region is now marked as a system one
+* Sped up loading of debug information (TDwarfStream reworked: DWARF loading now takes about 25% fewer instructions)
+* Fixed a bug in parsing the .debug_line header (DWARF < 4) that caused some line entries to be lost
+* Added a class for parsing the .eh_frame and .debug_frame sections to RawScanner (not yet connected to the output)
+* Fixed a rare bug that prevented opening the region information window
+* Sped up the search for an offset in exported functions by address (TRawScannerSymbolStorage.GetExportAtAddr).
+* The page properties now show the type of data the page holds
+* Fix the size of TDie.ATypeID, which prevented DWARF 2 data encoded with DW_FORM_ref_addr from being read
+
+More details: https://boosty.to/processmemorymap/posts/ae78c592-22c7-41c6-adf8-84cf9acc878c
 
 #### 1.7.54 from 18.10.2026
 * Added support for debug directories to the TRawPEImage class, property DebugDirList<>
@@ -82,6 +99,8 @@ ProcessMemoryMap has not been tested with older versions of Delphi, and compatib
 * The correct file extension is now used when saving animated resources
 * For class/dialog/window procedures, the module they reside in is now displayed
 
+More details: https://boosty.to/processmemorymap/posts/f8cec893-7111-442f-baa9-4753ec6d1b87
+
 #### 1.7.53 from 16.08.2026
 * Added a new mode for working with windows of a remote process
 * Fixed a long-standing bug in 64-bit heap handling
@@ -91,6 +110,8 @@ ProcessMemoryMap has not been tested with older versions of Delphi, and compatib
 * Completed the resources mode: added display of icon and cursor groups and SVG, and saving resources to disk
 * Restored Windows XP compatibility
 * Fixed a DPI issue with the VirtualStringTree control
+
+More details: https://boosty.to/processmemorymap/posts/dddfddd9-7811-4e14-a94d-26a181531e2b
 
 The full list of updates is in the updates.txt file
 

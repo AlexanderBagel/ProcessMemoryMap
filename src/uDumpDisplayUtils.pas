@@ -7,7 +7,7 @@
 //  *           : properties and parsed structures
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -48,6 +48,7 @@ uses
   uUtils,
   MemoryMap.Core,
   MemoryMap.Utils,
+  MemoryMap.RegionData,
   RawScanner.Core,
   RawScanner.ApiSet,
   RawScanner.Types,
@@ -113,6 +114,22 @@ type
     constructor CreateWithParam(AOverflow: Boolean);
     property Overflow: Boolean read FOverflow;
   end;
+
+type
+  TAddrInfo = record
+    RegionFilter: TFilters;
+    RegionType: TRegionType;
+    Area: string;
+    MappedFilePath: string;
+    IsExecutable: Boolean;
+    SectionName: string;
+    SectionSize: UInt32;
+    DirectoryName: string;
+    FuncName: string;
+    FuncOffset: Integer;
+  end;
+
+  function CollectAddrInfo(AddrVA: Pointer; out AInfo: TAddrInfo): Boolean;
 
 const
   EmptyHeader =
@@ -1540,7 +1557,40 @@ begin
   AddString(Result, 'GdiClientTID', @Buff[Cursor], dtDword, Cursor);
   AddString(Result, 'GdiThreadLocalInfo', @Buff[Cursor], dtInt64, Cursor);
   AddString(Result, EmptyHeader);
-  AddString(Result, 'Win32ClientInfo', @Buff[Cursor], dtBuff, 62 * SizeOf(SIZE_T), Cursor);
+
+  AddString(Result, '_CLIENTINFO.CI_flags', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, '_CLIENTINFO.cSpins', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, '_CLIENTINFO.dwExpWinVer', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.dwCompatFlags', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.dwCompatFlags2', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.dwTIFlags', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.pDeskInfo', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, '_CLIENTINFO.ulClientDelta', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, '_CLIENTINFO.phkCurrent', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, '_CLIENTINFO.fsHooks', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, 'Spare', @Buff[Cursor], dtBuff, 4, Cursor);
+  AddString(Result, '_CLIENTINFO.CallbackWnd[hwnd]', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, '_CLIENTINFO.CallbackWnd[pWnd]', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, '_CLIENTINFO.CallbackWnd[pActCtx]', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, '_CLIENTINFO.dwHookCurrent', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.cInDDEMLCallback', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.pClientThreadInfo', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, '_CLIENTINFO.dwHookData', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, '_CLIENTINFO.dwKeyCache', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.afKeyState[8]', @Buff[Cursor], dtBuff, 8, Cursor);
+  AddString(Result, '_CLIENTINFO.dwAsyncKeyCache', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.afAsyncKeyState[8]', @Buff[Cursor], dtBuff, 8, Cursor);
+  AddString(Result, '_CLIENTINFO.afAsyncKeyStateRecentDown[8]', @Buff[Cursor], dtBuff, 8, Cursor);
+  AddString(Result, '_CLIENTINFO.hKL', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, '_CLIENTINFO.CodePage', @Buff[Cursor], dtWord, Cursor);
+  AddString(Result, '_CLIENTINFO.achDbcsCF[2]', @Buff[Cursor], dtBuff, 2, Cursor);
+  AddString(Result, 'Spare', @Buff[Cursor], dtBuff, 4, Cursor);
+  AddString(Result, '_CLIENTINFO.msgDbcsCB', @Buff[Cursor], dtBuff, 48, Cursor);
+  AddString(Result, '_CLIENTINFO.lpdwRegisteredClasses', @Buff[Cursor], dtInt64, Cursor);
+  AddString(Result, EmptyHeader);
+  AddString(Result, 'Unknown Win32ClientInfo', @Buff[Cursor], dtBuff, $118, Cursor);
+  Assert(Cursor = $9F0);
+
   AddString(Result, EmptyHeader);
   AddString(Result, 'glDispatchTable', @Buff[Cursor], dtBuff, 233 * SizeOf(PVOID), Cursor);
   AddString(Result, EmptyHeader);
@@ -1800,7 +1850,39 @@ begin
   AddString(Result, 'GdiClientTID', @Buff[Cursor], dtDword, Cursor);
   AddString(Result, 'GdiThreadLocalInfo', @Buff[Cursor], dtDword, Cursor);
   AddString(Result, EmptyHeader);
-  AddString(Result, 'Win32ClientInfo', @Buff[Cursor], dtBuff, 248, Cursor);
+  //AddString(Result, 'Win32ClientInfo', @Buff[Cursor], dtBuff, 248, Cursor);
+
+  AddString(Result, '_CLIENTINFO.CI_flags', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.cSpins', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.dwExpWinVer', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.dwCompatFlags', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.dwCompatFlags2', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.dwTIFlags', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.pDeskInfo', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.ulClientDelta', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.phkCurrent', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.fsHooks', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.CallbackWnd[hwnd]', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.CallbackWnd[pWnd]', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.CallbackWnd[pActCtx]', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.dwHookCurrent', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.cInDDEMLCallback', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.pClientThreadInfo', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.dwHookData', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.dwKeyCache', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.afKeyState[8]', @Buff[Cursor], dtBuff, 8, Cursor);
+  AddString(Result, '_CLIENTINFO.dwAsyncKeyCache', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.afAsyncKeyState[8]', @Buff[Cursor], dtBuff, 8, Cursor);
+  AddString(Result, '_CLIENTINFO.afAsyncKeyStateRecentDown[8]', @Buff[Cursor], dtBuff, 8, Cursor);
+  AddString(Result, '_CLIENTINFO.hKL', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, '_CLIENTINFO.CodePage', @Buff[Cursor], dtWord, Cursor);
+  AddString(Result, '_CLIENTINFO.achDbcsCF[2]', @Buff[Cursor], dtBuff, 2, Cursor);
+  AddString(Result, '_CLIENTINFO.msgDbcsCB', @Buff[Cursor], dtBuff, 28, Cursor);
+  AddString(Result, '_CLIENTINFO.lpdwRegisteredClasses', @Buff[Cursor], dtDword, Cursor);
+  AddString(Result, EmptyHeader);
+  AddString(Result, 'Unknown Win32ClientInfo', @Buff[Cursor], dtBuff, $6C, Cursor);
+
+  Assert(Cursor = $7C4);
   AddString(Result, EmptyHeader);
   AddString(Result, 'glDispatchTable', @Buff[Cursor], dtBuff, 932, Cursor);
   AddString(Result, EmptyHeader);
@@ -3532,7 +3614,12 @@ begin
     begin
       with Module.CodeViewInfo do
         Pdb := RawScannerCore.PdbStorage.QueryPDB(UincalId, Age, PdbFileName);
-      Result := '[PDB] ' + UnDecorateSymbolName2(Pdb.Symbol[Index].Name);
+      case ASymbol.DataType of
+        sdtPdbFunc: Result := '[PDB] ';
+        sdtPdbStub: Result := '[PDB-Stub] ';
+        sdtPdbData: Result := '[PDB-Data] ';
+      end;
+      Result := Result + UnDecorateSymbolName2(Pdb.Symbol[Index].Name);
     end;
   end;
   if IncludeModuleName and not Result.IsEmpty and not AnsiSameText(Module.ImageName, _CurrentModuleName) then
@@ -4537,6 +4624,98 @@ begin
     Result := ' ; _TEB ???'
   else
     Result := ' ; _TEB->' + Result;
+end;
+
+function CollectAddrInfo(AddrVA: Pointer; out AInfo: TAddrInfo): Boolean;
+
+  procedure UpdateArea(const Value: string);
+  begin
+    if Value = '' then Exit;
+    if AInfo.Area = '' then
+      AInfo.Area := Value
+    else
+      AInfo.Area := Format('%s, %s', [AInfo.Area, Value]);
+  end;
+
+  procedure UpdateMappedFilePath(ARegion: TRegionData);
+  var
+    APath: string;
+  begin
+    if ARegion.Parent = nil then
+      APath := ARegion.Details
+    else
+      APath := ARegion.Parent.Details;
+    if FileExists(APath) then
+      AInfo.MappedFilePath := APath;
+  end;
+
+  procedure UpdateFunctionOffset;
+  var
+    FuncParam: TArray<string>;
+  begin
+    FuncParam := AInfo.FuncName.Split(['+0x']);
+    if Length(FuncParam) > 1 then
+    begin
+      AInfo.FuncName := FuncParam[0];
+      TryStrToInt('$' + FuncParam[1], AInfo.FuncOffset);
+    end;
+  end;
+
+var
+  Index: Integer;
+  Region: TRegionData;
+  ContainItem: TContainItem;
+  Section: TImageSectionHeaderEx;
+  AddrRva: UInt32;
+  KnownTypes: TSymbolDataTypes;
+begin
+  AInfo := Default(TAddrInfo);
+  MemoryMapCore.GetRegionIndex(AddrVA, Index);
+  Result := Index >= 0;
+  if not Result then Exit;
+  Region := MemoryMapCore.GetRegionAtUnfilteredIndex(Index);
+  AInfo.RegionType := Region.RegionType;
+  if AInfo.RegionType = rtSystem then
+    AInfo.RegionFilter := fiSystem
+  else
+    AInfo.RegionFilter := MemoryMapCore.RegionToFilterType(Region, fiMapped);
+  case AInfo.RegionType of
+    rtHeap:  UpdateArea('Heap');
+    rtThread: UpdateArea('Thread');
+    rtSystem:
+    begin
+      UpdateArea(string(Region.SystemData.Description));
+      for ContainItem in Region.Contains do
+        if (ContainItem.ItemType = itSystem) and
+          (NativeUInt(ContainItem.System.Address) <= NativeUInt(AddrVA)) then
+          UpdateArea(string(ContainItem.System.Description));
+    end;
+  end;
+  case Region.MBI.Type_9 of
+    MEM_MAPPED: UpdateMappedFilePath(Region);
+    MEM_IMAGE:
+    begin
+      UpdateMappedFilePath(Region);
+      Index := RawScannerCore.Modules.GetModule(ULONG64(Region.MBI.AllocationBase));
+      if Index < 0 then Exit;
+      AInfo.IsExecutable := True;
+      if RawScannerCore.Modules.Items[Index].SectionAtAddr(ULONG_PTR(AddrVA), Section) then
+      begin
+        AInfo.SectionName := Section.DisplayName;
+        AInfo.SectionSize := Section.SizeOfRawData;
+      end;
+      AddrRva := RawScannerCore.Modules.Items[Index].VaToRva(ULONG_PTR(AddrVA));
+      Index := RawScannerCore.Modules.Items[Index].DirectoryIndexFromRva(AddrRva);
+      if Index >= 0 then
+        AInfo.DirectoryName := DataDirectoriesName[Index];
+      AInfo.FuncName :=
+        MemoryMapCore.DebugMapData.GetDescriptionAtAddrWithOffset(ULONG_PTR(AddrVA), AInfo.MappedFilePath);
+      if AInfo.FuncName = '' then
+        AInfo.FuncName := GetAddrDescription(ULONG_PTR(AddrVA), stExport, KnownTypes, True, True);
+      if AInfo.FuncName <> '' then
+        UpdateFunctionOffset;
+    end;
+  end;
 end;
 
 { ENoMoreDataException }

@@ -7,7 +7,7 @@
 //  *           : in RAW mode, replacing dbghlp.dll and symsrv.dll
 //  * Author    : Alexander (Rouse_) Bagel   
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.2.30
+//  * Version   : 1.2.31
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -371,11 +371,11 @@ type
     property Request: HINTERNET read FRequest write FRequest;
   end;
 
-  TSymSrvProgressState = (spsConnecting, spsDownloading, spsDone, spsError);
-  TSymSrvContinueState = (scsRun, scsPause, scsCancel);
+  TSymSrvProgressState = (spsConnecting, spsDownloading, spsDone, spsError,
+    spsCancelled);
   TSymSrvProgressEvent = procedure(Sender: TObject;
     State: TSymSrvProgressState; Pdb: TPdb; BytesReceived, TotalBytes: Int64;
-    var AContinueState: TSymSrvContinueState) of object;
+    var AContinueState: TJobContinueState) of object;
 
   TSymSrv = class
   const
@@ -388,7 +388,7 @@ type
     FOnProgress: TSymSrvProgressEvent;
     function AuthKindToScheme(Kind: TProxyAuthKind): DWORD;
     procedure DoProgress(State: TSymSrvProgressState; Pdb: TPdb;
-      BytesReceived, TotalBytes: Int64; var AContinueState: TSymSrvContinueState);
+      BytesReceived, TotalBytes: Int64; var AContinueState: TJobContinueState);
     function OpenSession: HINTERNET;
     function PrepareRequest(const Url, Verb: string): TSymSrvHandleChain;
     function QueryStatusCode(hRequest: HINTERNET): DWORD;
@@ -416,7 +416,7 @@ type
   TAsyncSymSrv = class(TThread)
   private
     FBytesReceived, FTotalBytes: Int64;
-    FContinueState: TSymSrvContinueState;
+    FContinueState: TJobContinueState;
     FLastError: string;
     FLastErrorCode, FLastHttpStatus: DWORD;
     FPdb: TPdb;
@@ -426,7 +426,7 @@ type
     FOnProgress: TSymSrvProgressEvent;
     procedure InternalProgress(Sender: TObject; State: TSymSrvProgressState;
       Pdb: TPdb; BytesReceived, TotalBytes: Int64;
-      var AContinueState: TSymSrvContinueState);
+      var AContinueState: TJobContinueState);
     procedure NotifyProgress;
   protected
     procedure Execute; override;
@@ -526,70 +526,23 @@ type
     Kind: TSymJobKind;
   end;
 
-  TSymQueue = class;
-
-  TSymWorkerThread = class(TThread)
-  strict private
-    FOwner: TSymQueue;
-  protected
-    procedure Execute; override;
-  public
-    constructor Create(AOwner: TSymQueue);
-  end;
-
-  TSymJobQueue = class
-  private
-    FItems: TQueue<TSymJob>;
-    FLock: TCriticalSection;
-    FEvent: TEvent;
-    FContinueState: TSymSrvContinueState;
-  public
-    constructor Create;
-    destructor Destroy; override;
-    procedure Push(const Job: TSymJob);
-    function Pop(out Job: TSymJob): Boolean;
-    procedure Pause;
-    procedure Resume;
-    procedure Stop;
-  end;
-
-  TSymQueueDoneEvent = procedure(Sender: TObject; const Job: TSymJob; const Error: string) of object;
   TSymQueueProgressEvent = procedure(Sender: TObject; State: TSymSrvProgressState;
     Pdb: TPdb; BytesReceived, TotalBytes: Int64) of object;
 
-  TSymQueue = class
+  TSymPool = class(TJobPool<TSymJob>)
   strict private
-    FActiveWorkers, FTotal, FDone: Integer;
     FStorage: TPdbStorage;
-    FWorkers: TArray<TSymWorkerThread>;
-    FJobs: TSymJobQueue;
-    FContinueState: TSymSrvContinueState;
-    FStopped: Boolean;
-    FOnJobDone: TSymQueueDoneEvent;
-    FOnBatchDone: TNotifyEvent;
     FOnProgress: TSymQueueProgressEvent;
-    FOnStopped: TNotifyEvent;
     procedure HandleProgress(Sender: TObject; State: TSymSrvProgressState;
       Pdb: TPdb; BytesReceived, TotalBytes: Int64;
-      var AContinueState: TSymSrvContinueState);
-    procedure WorkerTerminated(Sender: TObject);
+      var AContinueState: TJobContinueState);
   protected
-    function GetNextJob(out Job: TSymJob): Boolean;
-    procedure RunJob(const Job: TSymJob);
-    procedure NotifyJobDone(const Job: TSymJob; const Error: string);
+    procedure RunJob(const Job: TSymJob); override;
   public
-    constructor Create(AStorage: TPdbStorage; AWorkerCount: Integer);
-    destructor Destroy; override;
+    constructor Create(AStorage: TPdbStorage; AWorkerCount: Integer); reintroduce;
     procedure QueryPdb(Pdb: TPdb);
     procedure DownloadPdb(Pdb: TPdb);
-    procedure Pause;
-    procedure Resume;
-    procedure Stop;
-    property ContinueState: TSymSrvContinueState read FContinueState;
-    property OnJobDone: TSymQueueDoneEvent read FOnJobDone write FOnJobDone;
-    property OnBatchDone: TNotifyEvent read FOnBatchDone write FOnBatchDone;
     property OnProgress: TSymQueueProgressEvent read FOnProgress write FOnProgress;
-    property OnStopped: TNotifyEvent read FOnStopped write FOnStopped;
   end;
 
   function GetImagePdbKey(const FilePath: string; out Key: TPdbKey): Boolean;
@@ -1385,7 +1338,7 @@ begin
 end;
 
 procedure TSymSrv.DoProgress(State: TSymSrvProgressState; Pdb: TPdb;
-  BytesReceived, TotalBytes: Int64; var AContinueState: TSymSrvContinueState);
+  BytesReceived, TotalBytes: Int64; var AContinueState: TJobContinueState);
 begin
   FState := State;
   if Assigned(FOnProgress) then
@@ -1492,7 +1445,7 @@ var
   OutStream: TFileStream;
   TotalReceived: Int64;
   TmpFile: string;
-  ContinueState: TSymSrvContinueState;
+  ContinueState: TJobContinueState;
 begin
   Result := False;
   ResetLastError;
@@ -1500,11 +1453,17 @@ begin
   ContentLength := 0;
   TotalReceived := 0;
   SetLength(Buff, BuffSize);
-  ContinueState := scsRun;
+  ContinueState := jcsRun;
   repeat
     DoProgress(spsConnecting, Pdb, TotalReceived, ContentLength, ContinueState);
-    if ContinueState = scsCancel then Exit;
-  until ContinueState = scsRun;
+    if ContinueState = jcsCancel then
+    begin
+      Pdb.UpdateState(psAvailableForLoading);
+      Result := True;
+      DoProgress(spsCancelled, Pdb, TotalReceived, ContentLength, ContinueState);
+      Exit;
+    end;
+  until ContinueState = jcsRun;
   Pdb.UpdateState(psLoading);
 
   Chain := PrepareRequest(Pdb.RemotePath, 'GET');
@@ -1555,12 +1514,12 @@ begin
         repeat
           DoProgress(spsDownloading, Pdb, TotalReceived, ContentLength, ContinueState);
           case ContinueState of
-            scsRun: ;
-            scsPause: Sleep(100);
-            scsCancel: Break;
+            jcsRun: ;
+            jcsPause: Sleep(100);
+            jcsCancel: Break;
           end;
-        until ContinueState = scsRun;
-        if ContinueState = scsCancel then
+        until ContinueState = jcsRun;
+        if ContinueState = jcsCancel then
         begin
           Pdb.UpdateState(psAvailableForLoading);
           Result := True;
@@ -1569,6 +1528,12 @@ begin
       until False;
     finally
       OutStream.Free;
+    end;
+
+    if ContinueState = jcsCancel then
+    begin
+      TFile.Delete(TmpFile);
+      Exit;
     end;
 
     if (FLastErrorCode = 0) and (ContentLength > 0) and (TotalReceived <> ContentLength) then
@@ -1601,10 +1566,13 @@ begin
 
   finally
     Chain.Free;
-    if Result then
-      DoProgress(spsDone, Pdb, TotalReceived, ContentLength, ContinueState)
+    if ContinueState = jcsCancel then
+      DoProgress(spsCancelled, Pdb, TotalReceived, ContentLength, ContinueState)
     else
-      DoProgress(spsError, Pdb, TotalReceived, ContentLength, ContinueState);
+      if Result then
+        DoProgress(spsDone, Pdb, TotalReceived, ContentLength, ContinueState)
+      else
+        DoProgress(spsError, Pdb, TotalReceived, ContentLength, ContinueState);
   end;
 end;
 
@@ -1884,7 +1852,7 @@ end;
 
 procedure TAsyncSymSrv.InternalProgress(Sender: TObject;
   State: TSymSrvProgressState; Pdb: TPdb; BytesReceived, TotalBytes: Int64;
-  var AContinueState: TSymSrvContinueState);
+  var AContinueState: TJobContinueState);
 begin
   FBytesReceived := BytesReceived;
   FState := State;
@@ -1908,7 +1876,10 @@ end;
 
 function TPdbKeyComparer.GetHashCode(const Value: TPdbKey): Integer;
 begin
-  Result := THashBobJenkins.GetHashValue(Value.Name[1], Length(Value.Name) * SizeOf(Char), 0);
+  if Value.Name = '' then
+    Result := 0
+  else
+    Result := THashBobJenkins.GetHashValue(Value.Name[1], Length(Value.Name) * SizeOf(Char), 0);
   Result := THashBobJenkins.GetHashValue(Value.Uid, SizeOf(TGUID), Result);
   Result := THashBobJenkins.GetHashValue(Value.Age, SizeOf(DWORD), Result);
 end;
@@ -2017,7 +1988,7 @@ begin
   end;
 
   if FCacheFolders.Count = 0 then
-    EPdbException.Create('The symbols server configuration has not been specified');
+    raise EPdbException.Create('The symbols server configuration has not been specified');
 
   RelativePath := GetRelativePath(APdbKey);
 
@@ -2345,247 +2316,53 @@ begin
   end;
 end;
 
-{ TSymWorkerThread }
+{ TSymPool }
 
-constructor TSymWorkerThread.Create(AOwner: TSymQueue);
+constructor TSymPool.Create(AStorage: TPdbStorage; AWorkerCount: Integer);
 begin
-  inherited Create(True);
-  FOwner := AOwner;
-  FreeOnTerminate := False;
-end;
-
-procedure TSymWorkerThread.Execute;
-var
-  Job: TSymJob;
-begin
-  TThread.NameThreadForDebugging('TSymWorkerThread');
-  while not Terminated do
-  begin
-    if FOwner.GetNextJob(Job) then
-      FOwner.RunJob(Job)
-    else
-      Break;
-  end;
-end;
-
-{ TSymJobQueue }
-
-constructor TSymJobQueue.Create;
-begin
-  inherited Create;
-  FItems := TQueue<TSymJob>.Create;
-  FLock := TCriticalSection.Create;
-  FEvent := TEvent.Create(nil, True, False, '');
-  FContinueState := scsRun;
-end;
-
-destructor TSymJobQueue.Destroy;
-begin
-  FEvent.Free;
-  FLock.Free;
-  FItems.Free;
-  inherited;
-end;
-
-procedure TSymJobQueue.Pause;
-begin
-  FContinueState := scsPause;
-end;
-
-function TSymJobQueue.Pop(out Job: TSymJob): Boolean;
-begin
-  while True do
-  begin
-    FLock.Enter;
-    try
-      case FContinueState of
-        scsRun:
-        begin
-          if FItems.Count > 0 then
-          begin
-            Job := FItems.Dequeue;
-            if FItems.Count = 0 then
-              FEvent.ResetEvent;
-            Exit(True);
-          end;
-        end;
-        scsPause: FEvent.ResetEvent;
-        scsCancel: Exit(False);
-      end;
-    finally
-      FLock.Leave;
-    end;
-    FEvent.WaitFor(INFINITE);
-  end;
-end;
-
-procedure TSymJobQueue.Push(const Job: TSymJob);
-begin
-  FLock.Enter;
-  try
-    FItems.Enqueue(Job);
-  finally
-    FLock.Leave;
-  end;
-  FEvent.SetEvent;
-end;
-
-procedure TSymJobQueue.Resume;
-begin
-  FLock.Enter;
-  try
-    FContinueState := scsRun;
-  finally
-    FLock.Leave;
-  end;
-  FEvent.SetEvent;
-end;
-
-procedure TSymJobQueue.Stop;
-begin
-  FLock.Enter;
-  try
-    FContinueState := scsCancel;
-  finally
-    FLock.Leave;
-  end;
-  FEvent.SetEvent;
-end;
-
-{ TSymQueue }
-
-constructor TSymQueue.Create(AStorage: TPdbStorage; AWorkerCount: Integer);
-var
-  I: Integer;
-begin
-  inherited Create;
   FStorage := AStorage;
   FStorage.OnProgress := HandleProgress;
-  FJobs := TSymJobQueue.Create;
-  FActiveWorkers := AWorkerCount;
-  SetLength(FWorkers, AWorkerCount);
-  for I := 0 to AWorkerCount - 1 do
-  begin
-    FWorkers[I] := TSymWorkerThread.Create(Self);
-    FWorkers[I].FreeOnTerminate := True;
-    FWorkers[I].OnTerminate := WorkerTerminated;
-  end;
-  for I := 0 to AWorkerCount - 1 do
-    FWorkers[I].Start;
+  inherited Create(AWorkerCount);
 end;
 
-destructor TSymQueue.Destroy;
-var
-  Worker: TSymWorkerThread;
-begin
-  if not FStopped then
-  begin
-    for Worker in FWorkers do
-      Worker.OnTerminate := nil;
-    Stop;
-  end;
-  FJobs.Free;
-  inherited;
-end;
-
-procedure TSymQueue.DownloadPdb(Pdb: TPdb);
+procedure TSymPool.DownloadPdb(Pdb: TPdb);
 var
   Job: TSymJob;
 begin
   Job.Pdb := Pdb;
   Job.Kind := jkDownload;
-  TInterlocked.Increment(FTotal);
-  FJobs.Push(Job);
+  Push(Job);
 end;
 
-function TSymQueue.GetNextJob(out Job: TSymJob): Boolean;
-begin
-  Result := FJobs.Pop(Job);
-end;
-
-procedure TSymQueue.HandleProgress(Sender: TObject;
+procedure TSymPool.HandleProgress(Sender: TObject;
   State: TSymSrvProgressState; Pdb: TPdb; BytesReceived, TotalBytes: Int64;
-  var AContinueState: TSymSrvContinueState);
+  var AContinueState: TJobContinueState);
 begin
-  AContinueState := FContinueState;
+  AContinueState := ContinueState;
   if Assigned(FOnProgress) then
-    TThread.Queue(nil, procedure
+    QueueToMain(procedure
     begin
       FOnProgress(Self, State, Pdb, BytesReceived, TotalBytes);
     end);
 end;
 
-procedure TSymQueue.NotifyJobDone(const Job: TSymJob;
-  const Error: string);
-var
-  Done: Integer;
-begin
-  Done := TInterlocked.Increment(FDone);
-  TThread.Queue(nil, procedure
-  begin
-    if Assigned(FOnJobDone) then
-      FOnJobDone(Self, Job, Error);
-    if (Done >= FTotal) and Assigned(FOnBatchDone) then
-      FOnBatchDone(Self);
-  end);
-end;
-
-procedure TSymQueue.Pause;
-begin
-  if FStopped then Exit;
-  FContinueState := scsPause;
-  FJobs.Pause;
-end;
-
-procedure TSymQueue.QueryPdb(Pdb: TPdb);
+procedure TSymPool.QueryPdb(Pdb: TPdb);
 var
   Job: TSymJob;
 begin
   Job.Pdb := Pdb;
   Job.Kind := jkQuery;
-  TInterlocked.Increment(FTotal);
-  FJobs.Push(Job);
+  Push(Job);
 end;
 
-procedure TSymQueue.Resume;
+procedure TSymPool.RunJob(const Job: TSymJob);
 begin
-  if FStopped then Exit;
-  FContinueState := scsRun;
-  FJobs.Resume;
-end;
-
-procedure TSymQueue.RunJob(const Job: TSymJob);
-var
-  Error: string;
-begin
-  Error := '';
-  try
-    case Job.Kind of
-      jkQuery:
-        FStorage.QueryRemotePDB(Job.Pdb);
-      jkDownload:
-        FStorage.DownloadPDB(Job.Pdb, pdmSync);
-    end;
-  except
-    on E: Exception do
-      Error := E.ClassName + ': ' + E.Message;
+  case Job.Kind of
+    jkQuery:
+      FStorage.QueryRemotePDB(Job.Pdb);
+    jkDownload:
+      FStorage.DownloadPDB(Job.Pdb, pdmSync);
   end;
-  NotifyJobDone(Job, Error);
-end;
-
-procedure TSymQueue.Stop;
-begin
-  if FStopped then Exit;
-  FStopped := True;
-  FContinueState := scsCancel;
-  FJobs.Stop;
-end;
-
-procedure TSymQueue.WorkerTerminated(Sender: TObject);
-begin
-  if TInterlocked.Decrement(FActiveWorkers) = 0 then
-    if Assigned(FOnStopped) then
-      FOnStopped(Self);
 end;
 
 end.

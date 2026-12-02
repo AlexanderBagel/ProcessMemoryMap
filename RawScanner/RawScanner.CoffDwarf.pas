@@ -7,7 +7,7 @@
 //  *           : information in COFF and DWARF formats.
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.2.30
+//  * Version   : 1.2.31
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -67,6 +67,7 @@ uses
   SysUtils,
   Math,
   Generics.Collections,
+  Generics.Defaults,
   RawScanner.Types,
   RawScanner.SymbolStorage;
 
@@ -713,7 +714,83 @@ const
     'ST0', 'ST1', 'ST2', 'ST3', 'ST4', 'ST5', 'ST6', 'ST7',
     'MM0', 'MM1', 'MM2', 'MM3', 'MM4', 'MM5', 'MM6', 'MM7', 'RFLAGS'
   );
-  
+
+  // Pointer encodings, from dwarf2.h.
+  DW_EH_PE_absptr   = $00;
+  DW_EH_PE_omit     = $FF;
+
+  DW_EH_PE_uleb128  = $01;
+  DW_EH_PE_udata2   = $02;
+  DW_EH_PE_udata4   = $03;
+  DW_EH_PE_udata8   = $04;
+  DW_EH_PE_sleb128  = $09;
+  DW_EH_PE_sdata2   = $0A;
+  DW_EH_PE_sdata4   = $0B;
+  DW_EH_PE_sdata8   = $0C;
+  DW_EH_PE_signed   = $08;
+
+  DW_EH_PE_pcrel    = $10;
+  DW_EH_PE_textrel  = $20;
+  DW_EH_PE_datarel  = $30;
+  DW_EH_PE_funcrel  = $40;
+  DW_EH_PE_aligned  = $50;
+
+  DW_EH_PE_indirect	= $80;
+
+  // dwarf unwind instructions
+
+  DW_CFA_nop                = $00;
+  DW_CFA_set_loc            = $01;
+  DW_CFA_advance_loc1       = $02;
+  DW_CFA_advance_loc2       = $03;
+  DW_CFA_advance_loc4       = $04;
+  DW_CFA_offset_extended    = $05;
+  DW_CFA_restore_extended   = $06;
+  DW_CFA_undefined          = $07;
+  DW_CFA_same_value         = $08;
+  DW_CFA_register           = $09;
+  DW_CFA_remember_state     = $0A;
+  DW_CFA_restore_state      = $0B;
+  DW_CFA_def_cfa            = $0C;
+  DW_CFA_def_cfa_register   = $0D;
+  DW_CFA_def_cfa_offset     = $0E;
+  DW_CFA_def_cfa_expression = $0F;
+  DW_CFA_expression         = $10;
+  DW_CFA_offset_extended_sf = $11;
+  DW_CFA_def_cfa_sf         = $12;
+  DW_CFA_def_cfa_offset_sf  = $13;
+  DW_CFA_val_offset         = $14;
+  DW_CFA_val_offset_sf      = $15;
+  DW_CFA_val_expression     = $16;
+  DW_CFA_advance_loc        = $40; // high 2 bits are 0x1, lower 6 bits are delta
+  DW_CFA_offset             = $80; // high 2 bits are 0x2, lower 6 bits are register
+  DW_CFA_restore            = $C0; // high 2 bits are 0x3, lower 6 bits are register
+
+  DW_CFA_GNU_window_save = $2D;
+  DW_CFA_GNU_args_size = $2E;
+  DW_CFA_GNU_negative_offset_extended = $2F;
+
+  // DWARF register numbers for x86-64 (System V AMD64 ABI, Table 3.36).
+
+  DW_REG_RAX  = 0;
+  DW_REG_RDX  = 1;
+  DW_REG_RCX  = 2;
+  DW_REG_RBX  = 3;
+  DW_REG_RSI  = 4;
+  DW_REG_RDI  = 5;
+  DW_REG_RBP  = 6;
+  DW_REG_RSP  = 7;
+  DW_REG_R8   = 8;
+  DW_REG_R9   = 9;
+  DW_REG_R10  = 10;
+  DW_REG_R11  = 11;
+  DW_REG_R12  = 12;
+  DW_REG_R13  = 13;
+  DW_REG_R14  = 14;
+  DW_REG_R15  = 15;
+  DW_REG_RETURN_ADDRESS = 16;   // RA; on x86-64 this is rip
+
+
 type
   TDebugInfoType = (ditCoff, ditDwarfDie, ditDwarfLines, ditStab, ditPdb, ditSymbols);
   TDebugInfoTypes = set of TDebugInfoType;
@@ -1049,7 +1126,7 @@ type
     property CoffStrings: TList<TCoffFunction> read FCoffStrings;
   end;
 
-  EOverDataStreamException = class(Exception);
+  EDwarfStreamException = class(Exception);
 
   /// <summary>
   ///  The stream sits on top of another stream and allows reading/writing
@@ -1060,41 +1137,66 @@ type
   ///  только в пределах указанной области
   /// </remarks>
   TDwarfStream = class(TStream)
+  strict private type
+    TSubRange = record
+      StartInRoot: Int64;
+      Size: Int64;
+      ReadLimit: Int64;
+    end;
   strict private
     FOwnDataStream: Boolean;
     FDataStream: TStream;
-    FStartData, FEndData,
-    FSize, FPosition: Int64;
-    FPreviosPosition, FPreviosNativePosition, FAbsolutePosition: Int64;
-    function GetMemory: Pointer;
-    function GetNativeStartOffset: Int64;
-    procedure UpdatePrevios;
+    FMemory: PByte;
+    FBaseStart: Int64;
+    FRangeStart: Int64;
+    FRangeSize: Int64;
+    FPosition: Int64;
+    FPreviosPosition: Int64;
+    FReadLimit: Int64;
+    FSubRangeStack: array of TSubRange;
+    FSubRangeDepth: Integer;
+    function InternalReadPointer(ByteCount: Integer): PByte; inline;
+    function GetInternalPosition(const Index: Integer): Int64;
   protected
     function GetSize: Int64; override;
-    procedure ReNew(ASize: Int64); overload;
-    procedure ReNew(AStartData, ASize: Int64); overload;
-    procedure ReNew(ADataStream: TStream; AStartData, ASize: Int64); overload;
+    {$IFDEF FPC}
+    function GetPosition: Int64; override;
+    procedure SetPosition(const Pos: Int64); override;
+    {$ENDIF}
   public
-    constructor Create(ADataStream: TStream; AStartData, AEndData: Int64;
-      ADataStreamOwner: Boolean = False);
+    constructor Create(ADataStream: TStream; AStartPosition, ALength: Int64;
+      ADataStreamOwner: Boolean = False); overload;
     destructor Destroy; override;
-    function GetNativePosition: Int64;
+    function BeginSubRange(AStart, ALength: Int64): TDwarfStream; overload;
+    function BeginSubRange(ALength: Int64): TDwarfStream; overload;
+    procedure EndSubRange;
+    procedure SetBaseRange(AStartPosition, ALength: Int64);
+
     function EOF: Boolean;
     function Read(var Buffer; Count: Longint): Longint; override;
-    function Seek(const Offset: Int64; Origin: TSeekOrigin): Int64; overload; override;
-    procedure SeekToEnd;
     function ReadByte: Byte;
+    function ReadShortInt: ShortInt;
     function ReadWord: Word;
-    function ReadDWORD: DWORD;
-    function ReadUInt64: Uint64;
+    function ReadSmallInt: SmallInt;
+    function ReadInt32: Int32;
+    function ReadInt64: Int64;
+    function ReadUInt32: UInt32;
+    function ReadUInt64: UInt64;
     // 7.6 Variable Length Data
     function ReadLEB128: Int64;
     function ReadULEB128: UInt64;
     function ReadPAnsiChar: PAnsiChar;
     function ReadString: string;
-    property AbsolutePosition: Int64 read FAbsolutePosition;
-    property PreviosPosition: Int64 read FPreviosPosition;
-    property PreviosNativePosition: Int64 read FPreviosNativePosition;
+    function Seek(const Offset: Int64; Origin: TSeekOrigin): Int64; overload; override;
+    procedure SeekToEnd;
+    procedure Skip(ByteCount: Int64);
+
+    property PositionInBase: Int64 index 0 read GetInternalPosition;
+    property PositionInStream: Int64 index 1 read GetInternalPosition;
+    property PreviosPosition: Int64 index 2 read GetInternalPosition;
+    property PreviosPositionInBase: Int64 index 3 read GetInternalPosition;
+    property PreviosPositionInStream: Int64 index 4 read GetInternalPosition;
+    property SubRangeDepth: Integer read FSubRangeDepth;
   end;
 
   // class storing references to debug sections
@@ -1107,7 +1209,7 @@ type
 
   TDwarfContext = class
   strict private const
-    KnownSectionCount = 8;
+    KnownSectionCount = 11;
     SectionName: array [0..KnownSectionCount - 1] of string = (
       '.debug_line',
       '.debug_info',
@@ -1116,7 +1218,11 @@ type
       '.debug_line_str',
       '.stab',
       '.stabstr',
-      '.debug_loc'
+      '.debug_loc',
+      // for unwind
+      '.debug_frame',
+      '.eh_frame',
+      '.eh_frame_hdr'
     );
   strict private
     FImage: TAbstractImageGate;
@@ -1139,6 +1245,9 @@ type
     property stab: TDwarfStream read FStreams[5];
     property stabstr: TDwarfStream read FStreams[6];
     property debug_loc: TDwarfStream read FStreams[7];
+    property debug_frame: TDwarfStream read FStreams[8];
+    property eh_frame: TDwarfStream read FStreams[9];
+    property eh_frame_hdr: TDwarfStream read FStreams[10];
     property Image: TAbstractImageGate read FImage;
     {$ifdef debug_dump}
     property Debug: TStringList read FDebug;
@@ -1167,7 +1276,7 @@ type
     function ReadFileEntry(AStream: TDwarfStream): TFileEntry;
   protected
     procedure AddLine(ACtx: TDwarfContext;
-      AAddrVA: UInt64; AFileId: Word; ALine: DWORD; IsStmt: Boolean);
+      AAddrVA: ULONG_PTR64; AFileId: Word; ALine: DWORD; IsStmt: Boolean);
     property DirList: TStringList read FDirList;
     property Files: TList<TFileEntry> read FFiles;
   public
@@ -1269,7 +1378,7 @@ type
     // ID of the element that contains the description of the type of the current element
     // [ru] ID элемента, который содержит описание типа текущего элемента
 
-    ATypeID,
+    ATypeID: UInt64;
 
     // index in the array with the element type (array, base type, reference, etc.)
     // [ru] индекс в массиве с типом элемента (массив, базовый тип, ссылка и т.п.)
@@ -1493,6 +1602,176 @@ type
     constructor Create(ADwarf: TDwarfDebugInfo; ACtx: TDwarfContext);
     destructor Destroy; override;
     function Load: Boolean;
+  end;
+
+  TCommonInformationEntry = record
+    CodeAlignment: UInt64;
+    DataAlignment: Int64;
+    ReturnAddressRegister: Integer;
+    FdePointerEncoding: Byte;
+    IsSignalFrame: Boolean;
+    HasAugmentationData: Boolean;
+    InstructionsStart,
+    InstructionsEnd: Int64;
+  end;
+
+  TFrameDescriptionEntry = record
+    StartAddress,
+    EndAddress: ULONG_PTR64;
+    CieId: Int64;
+    InstructionsStart,
+    InstructionsEnd: Int64;
+  end;
+
+  // CFA - Canonical Frame Address: the value of the caller's RSP
+  //       just before the call instruction.
+  //       The return address always lies at address CFA-8.
+  //       Knowing the CFA of a frame, we find the return address and
+  //       move on to the caller's frame, for which the CFA is
+  //       computed anew.
+
+  // CFA - Canonical Frame Address, эталонный адрес кадра: значение RSP
+  //       вызывающей функции в момент перед инструкцией call.
+  //       Адрес возврата всегда лежит по адресу CFA-8.
+  //       Зная CFA кадра, мы находим адрес возврата и переходим к кадру
+  //       вызывающей функции, для которой CFA считается заново.
+
+  TCanonicalFrameAddress = UInt64;
+
+  TExpressionLocation = record
+    Start,
+    Length: Integer;
+  end;
+
+  // Where the value of a register of the calling frame can be found
+  // [ru] Что известно о том, где лежит значение регистра в вызывающем кадре
+
+  TRuleKind = (
+    rkSame,        // value is unchanged (or no rule is given)
+    rkUndef,       // no value (for the return address it means "end of stack")
+    rkMemOffset,   // value is stored in memory at address CFA + Offset
+    rkValOffset,   // value equals CFA + Offset
+    rkRegister,    // value is held in another register
+    rkMemExpr,     // address of the value is computed by a DWARF expression
+    rkValExpr      // the value itself is computed by a DWARF expression
+  );
+
+  TRule = record
+    Kind: TRuleKind;
+    Offset: Int64;
+    OtherRegister: Integer;
+    Expression: TExpressionLocation; // for rkMemExpr and rkValExpr
+  end;
+
+  // How exactly to compute the CFA from the computed CFI row (the row
+  // produced by running the CFA program up to the required PC): either
+  // as "register + offset", or by evaluating a DWARF expression.
+
+  // [ru] Как именно считать CFA из рассчитанной CFI строки
+
+  TCfaKind = (
+    ckUndefined,
+    ckRegisterPlusOffset,   // CFA = (register) + offset
+    ckExpression            // CFA is computed by a DWARF expression
+  );
+
+  // One row of the CFI table for a specific PC: a ready rule "how to get the CFA and the registers"
+  // [ru] Строка таблицы CFI для конкретного PC: готовое правило "как получить CFA и регистры"
+
+  TCallFrameInformationRow = record
+    CieId: Int64;
+    CfaKind: TCfaKind;
+    CfaRegister: Integer;
+    CfaOffset: Int64;
+    CfaExpression: TExpressionLocation; // for ckExpression
+    RegisterRules: array[0..DW_REG_RETURN_ADDRESS] of TRule;
+  end;
+
+  TRegisters = record
+    PC, SP, BP: ULONG_PTR64;
+    IsBPKnown: Boolean; // RBP for the topmost frame is unknown
+  end;
+
+  TReadPTR64 = function(Address: ULONG_PTR64; out Value: ULONG_PTR64): Boolean of object;
+  TExceptionFramesLoadResult = (eflrNoData, eflrDone, eflrError);
+
+  { TExceptionFramesLoader }
+
+  TExceptionFramesLoader = class
+  private const
+    TargetPointerSize = 8; // Only 64-bit is supported!
+    RegRbpId = 6;
+    RegRspId = 7;
+    RegRipId = 16;
+    CieIdSectionMask = Int64($8000000000000000);
+  private type
+    TCfaProgramState = record
+      Row, InitialRow: TCallFrameInformationRow;
+      CurrentLocation, TargetLocation: ULONG_PTR64;
+      StopAtTargetLocation: Boolean;
+    end;
+    TDwarfCieOffsetMode = (dcomUnknow, dcomInt32, dcomInt64);
+  private
+    FCfiStack: TStack<TCallFrameInformationRow>;
+    FCieDict: TDictionary<Int64, TCommonInformationEntry>;
+    FCtx: TDwarfContext;
+    FFdeList: TList<TFrameDescriptionEntry>;
+    FFdeCieOffsetMode: TDwarfCieOffsetMode;
+    FProcessStream: TDwarfStream;
+    function ExecuteCFA(const Cie: TCommonInformationEntry;
+      var State: TCfaProgramState; Stream: TDwarfStream): Boolean;
+    function EvaluateExpression(CieId: Int64; const Expression: TExpressionLocation;
+      const Registers: TRegisters; const InitialStackValues: array of ULONG_PTR64;
+      ReadPtrCallback: TReadPTR64; out RuleResult: ULONG_PTR64): Boolean;
+    function GetCieIdStream(CieId: Int64): TDwarfStream;
+    function GetCieIdEntryOffset(CieId: Int64): Int64; inline;
+    function GetFde(Index: Integer): TFrameDescriptionEntry;
+    function GetFdeCount: Integer;
+    function MakeCieID(IsEhFrame: Boolean; EntryOffset: Int64): Int64;
+    procedure ParseCIE(CieId: Int64; Stream: TDwarfStream);
+    procedure ParseFDE(CieId: Int64; Stream: TDwarfStream);
+    function ParseFrameSection(Stream: TDwarfStream; IsEhFrame: Boolean): Boolean;
+    procedure RaiseInternal(const AMessage: string);
+    function ReadEncodedPointer(Encoding: Byte; Stream: TDwarfStream): UInt64;
+  public
+    constructor Create(ACtx: TDwarfContext);
+    destructor Destroy; override;
+    function ExecuteCfaProgramForPc(AddrVA: ULONG_PTR64;
+      out CfiRow: TCallFrameInformationRow;
+      out Cie: TCommonInformationEntry): Boolean;
+    function ExpressionBytes(CieId: Int64; const Expression: TExpressionLocation): TBytes;
+    /// <summary>
+    ///  Evaluates the CFA given by an expression (DW_CFA_def_cfa_expression).
+    ///  The evaluator stack is empty at the start
+    /// </summary>
+    /// <remarks>
+    ///  [ru] Вычисляет CFA, заданный выражением (DW_CFA_def_cfa_expression).
+    ///  Стек вычислителя в начале пуст
+    /// </remarks>
+    function EvaluateCfaExpression(const CfiRow: TCallFrameInformationRow;
+      const Registers: TRegisters; ReadPtrCallback: TReadPTR64;
+      out CFA: TCanonicalFrameAddress): Boolean;
+    /// <summary>
+    ///  Evaluates the expression of a register rule (DW_CFA_expression or DW_CFA_val_expression).
+    ///  According to DWARF, the CFA of the frame is already on the evaluator stack at the start.
+    ///  What the result means is decided by the caller from Rule.Kind:
+    ///  for rkExpr it is the memory address where the register value is stored,
+    ///  for rkValExpr it is the register value itself.
+    /// </summary>
+    /// <remarks>
+    ///  [ru] Вычисляет выражение правила регистра (DW_CFA_expression или DW_CFA_val_expression).
+    ///  Согластно DWARF на стеке вычислителя в начале уже лежит CFA кадра.
+    ///  Что именно означает результат, решает вызывающий по Rule.Kind:
+    ///  для rkExpr это адрес в памяти, где лежит значение регистра,
+    ///  для rkValExpr - само значение регистра.
+    /// </remarks>
+    function EvaluateRegisterExpression(CieId: Int64; const Rule: TRule;
+      const Registers: TRegisters; CFA: TCanonicalFrameAddress;
+      ReadPtrCallback: TReadPTR64; out RuleResult: ULONG_PTR64): Boolean;
+    function FindFDE(AddrVA: ULONG_PTR64; out Fde: TFrameDescriptionEntry): Boolean;
+    function Load: TExceptionFramesLoadResult;
+    property Count: Integer read GetFdeCount;
+    property Fde[Index: Integer]: TFrameDescriptionEntry read GetFde; default;
   end;
 
   function DemangleName(const AName: string; Executable: Boolean): string;
@@ -1914,20 +2193,56 @@ begin
 end;
 
 function TCoffDebugInfo.SymbolAtName(const AName: string): Integer;
+var
+  I: Integer;
 begin
   Result := -1;
-  for var I := 0 to FCoffStrings.Count - 1 do
+  for I := 0 to FCoffStrings.Count - 1 do
     if AnsiSameText(AName, FCoffStrings.List[I].DisplayName) then
       Exit(I);
 end;
 
 { TDwarfStream }
 
-constructor TDwarfStream.Create(ADataStream: TStream; AStartData,
-  AEndData: Int64; ADataStreamOwner: Boolean);
+function TDwarfStream.BeginSubRange(AStart, ALength: Int64): TDwarfStream;
+var
+  NewStart, NewEnd: Int64;
+begin
+  if FSubRangeDepth = Length(FSubRangeStack) then
+    SetLength(FSubRangeStack, FSubRangeDepth + 4);
+
+  FSubRangeStack[FSubRangeDepth].StartInRoot := FRangeStart;
+  FSubRangeStack[FSubRangeDepth].Size := FRangeSize;
+  FSubRangeStack[FSubRangeDepth].ReadLimit := FReadLimit;
+  Inc(FSubRangeDepth);
+
+  if ALength < 0 then
+    ALength := 0;
+
+  NewStart := FRangeStart + AStart;
+  NewEnd := NewStart + ALength;
+
+  if NewEnd < FReadLimit then
+    FReadLimit := NewEnd;
+
+  FRangeStart := NewStart;
+  FRangeSize := ALength;
+  FPosition := 0;
+  FPreviosPosition := 0;
+  Result := Self;
+end;
+
+function TDwarfStream.BeginSubRange(ALength: Int64): TDwarfStream;
+begin
+  Result := BeginSubRange(FPosition, ALength);
+end;
+
+constructor TDwarfStream.Create(ADataStream: TStream; AStartPosition,
+  ALength: Int64; ADataStreamOwner: Boolean);
 begin
   FOwnDataStream := ADataStreamOwner;
-  ReNew(ADataStream, AStartData, AEndData);
+  FDataStream := ADataStream;
+  SetBaseRange(AStartPosition, ALength);
 end;
 
 destructor TDwarfStream.Destroy;
@@ -1937,80 +2252,153 @@ begin
   inherited;
 end;
 
+procedure TDwarfStream.EndSubRange;
+var
+  PositionInRoot: Int64;
+begin
+  if FSubRangeDepth = 0 then
+    raise EDwarfStreamException.Create('EndSubRange without BeginSubRange');
+
+  PositionInRoot := FRangeStart + FPosition;
+
+  Dec(FSubRangeDepth);
+  FRangeStart := FSubRangeStack[FSubRangeDepth].StartInRoot;
+  FRangeSize := FSubRangeStack[FSubRangeDepth].Size;
+  FReadLimit := FSubRangeStack[FSubRangeDepth].ReadLimit;
+
+  FPosition := PositionInRoot - FRangeStart;
+  if FPosition < 0 then
+    FPosition := 0;
+  if FPosition > FRangeSize then
+    FPosition := FRangeSize;
+  FPreviosPosition := FPosition;
+end;
+
 function TDwarfStream.EOF: Boolean;
 begin
-  Result := FPosition >= FSize;
+  Result := FPosition >= FRangeSize;
 end;
 
-function TDwarfStream.GetMemory: Pointer;
+function TDwarfStream.GetInternalPosition(const Index: Integer): Int64;
 begin
-  if FDataStream is TDwarfStream then
-    Result := TDwarfStream(FDataStream).GetMemory
+  case Index of
+    0: Result := FRangeStart + FPosition - FBaseStart;
+    1: Result := FRangeStart + FPosition;
+    2: Result := FPreviosPosition;
+    3: Result := FRangeStart + FPreviosPosition - FBaseStart;
+    4: Result := FRangeStart + FPreviosPosition;
   else
-    if FDataStream is TMemoryStream then
-      Result := TMemoryStream(FDataStream).Memory
-    else
-      Result := nil;
+    raise EDwarfStreamException.CreateFmt('GetInternalPosition Invalid Index (%d)', [Index]);
+  end;
 end;
 
-function TDwarfStream.GetNativePosition: Int64;
+{$IFDEF FPC}
+function TDwarfStream.GetPosition: Int64;
 begin
-  Result := GetNativeStartOffset + FPosition;
+  Result := FPosition;
 end;
-
-function TDwarfStream.GetNativeStartOffset: Int64;
-begin
-  if FDataStream is TDwarfStream then
-    Result := TDwarfStream(FDataStream).GetNativeStartOffset + FStartData
-  else
-    Result := FStartData;
-end;
+{$ENDIF}
 
 function TDwarfStream.GetSize: Int64;
 begin
-  Result := FSize;
+  Result := FRangeSize;
+end;
+
+function TDwarfStream.InternalReadPointer(ByteCount: Integer): PByte;
+var
+  PositionInRoot: Int64;
+begin
+  PositionInRoot := FRangeStart + FPosition;
+  if (FMemory <> nil) and (PositionInRoot + ByteCount <= FReadLimit) then
+  begin
+    Result := FMemory + PositionInRoot;
+    FPreviosPosition := FPosition;
+    Inc(FPosition, ByteCount);
+  end
+  else
+    Result := nil;
 end;
 
 function TDwarfStream.Read(var Buffer; Count: Longint): Longint;
+var
+  PositionInRoot, AvailableInRoot: Int64;
 begin
-  FDataStream.Position := FStartData + FPosition;
   FPreviosPosition := FPosition;
-  FPreviosNativePosition := GetNativePosition;
-  if Count > FSize - FPosition then
-    Count := FSize - FPosition;
-  Result := FDataStream.Read(Buffer, Count);
+  if Count > FRangeSize - FPosition then
+    Count := FRangeSize - FPosition;
+  if Count <= 0 then
+    Exit(0);
+
+  PositionInRoot := FRangeStart + FPosition;
+  AvailableInRoot := FReadLimit - PositionInRoot;
+  if AvailableInRoot <= 0 then
+    Exit(0);
+  if Count > AvailableInRoot then
+    Count := AvailableInRoot;
+
+  if FMemory <> nil then
+  begin
+    Move(FMemory[PositionInRoot], Buffer, Count);
+    Result := Count;
+  end
+  else
+  begin
+    FDataStream.Position := PositionInRoot;
+    Result := FDataStream.Read(Buffer, Count);
+  end;
   Inc(FPosition, Result);
 end;
 
 function TDwarfStream.ReadByte: Byte;
+var
+  Data: PByte;
 begin
-  ReadBuffer(Result, SizeOf(Result));
+  Data := InternalReadPointer(SizeOf(Result));
+  if Data <> nil then
+    Result := Data^
+  else
+    ReadBuffer(Result, SizeOf(Result));
 end;
 
-function TDwarfStream.ReadDWORD: DWORD;
+function TDwarfStream.ReadInt32: Int32;
+var
+  Data: PByte;
 begin
-  ReadBuffer(Result, SizeOf(Result));
+  Data := InternalReadPointer(SizeOf(Result));
+  if Data <> nil then
+    Result := PInteger(Data)^
+  else
+    ReadBuffer(Result, SizeOf(Result));
+end;
+
+function TDwarfStream.ReadInt64: Int64;
+var
+  Data: PByte;
+begin
+  Data := InternalReadPointer(SizeOf(Result));
+  if Data <> nil then
+    Result := PInt64(Data)^
+  else
+    ReadBuffer(Result, SizeOf(Result));
 end;
 
 function TDwarfStream.ReadLEB128: Int64;
 var
-  Chunk, ChunkShift: Int64;
-  SavePos, SaveNativePos: Int64;
+  Chunk, ChunkShift, SavePos: Int64;
 begin
   Result := 0;
   ChunkShift := 0;
-  Chunk := 0;
   SavePos := FPosition;
-  SaveNativePos := GetNativePosition;
-  ReadBuffer(Chunk, 1);
+  Chunk := ReadByte;
   while ChunkShift < 63 do
   begin
     Result := Result or ((Chunk and $7F) shl ChunkShift);
     Inc(ChunkShift, 7);
     if Chunk and $80 = 0 then
       Break;
-    ReadBuffer(Chunk, 1);
+    Chunk := ReadByte;
   end;
+  FPreviosPosition := SavePos;
 
   // setting the sign that is stored in bit 7
   // of the last read seven-bit chunk
@@ -2020,18 +2408,24 @@ begin
 
   ChunkShift := 1 shl (ChunkShift - 1);
   Result := Result or not ((Result and ChunkShift) - 1);
-  FPreviosPosition := SavePos;
-  FPreviosNativePosition := SaveNativePos;
-  FAbsolutePosition := SavePos;
-  if FDataStream is TDwarfStream then
-    FAbsolutePosition := FStartData + SavePos;
 end;
 
 function TDwarfStream.ReadPAnsiChar: PAnsiChar;
 begin
-  Result := GetMemory;
-  Inc(Result, GetNativePosition);
+  if FMemory = nil then
+    raise EDwarfStreamException.Create('ReadPAnsiChar requires TMemoryStream as root stream');
+  Result := PAnsiChar(FMemory + FRangeStart + FPosition);
   Seek({$IFNDEF FPC}AnsiStrings.{$ENDIF}StrLen(Result) + 1, soFromCurrent);
+end;
+
+function TDwarfStream.ReadShortInt: ShortInt;
+begin
+  Result := ShortInt(ReadByte);
+end;
+
+function TDwarfStream.ReadSmallInt: SmallInt;
+begin
+  Result := SmallInt(ReadWord);
 end;
 
 function TDwarfStream.ReadString: string;
@@ -2039,91 +2433,118 @@ begin
   Result := string(AnsiString(ReadPAnsiChar));
 end;
 
-function TDwarfStream.ReadUInt64: Uint64;
+function TDwarfStream.ReadUInt32: UInt32;
+var
+  Data: PByte;
 begin
-  ReadBuffer(Result, SizeOf(Result));
+  Data := InternalReadPointer(SizeOf(Result));
+  if Data <> nil then
+    Result := PUInt32(Data)^
+  else
+    ReadBuffer(Result, SizeOf(Result));
+end;
+
+function TDwarfStream.ReadUInt64: UInt64;
+var
+  Data: PByte;
+begin
+  Data := InternalReadPointer(SizeOf(Result));
+  if Data <> nil then
+    Result := PUInt64(Data)^
+  else
+    ReadBuffer(Result, SizeOf(Result));
 end;
 
 function TDwarfStream.ReadULEB128: UInt64;
 var
-  Chunk, ChunkShift: Int64;
-  SavePos, SavewNativePos: Int64;
+  Chunk, ChunkShift, SavePos: Int64;
 begin
   Result := 0;
   ChunkShift := 0;
-  Chunk := 0;
   SavePos := FPosition;
-  SavewNativePos := GetNativePosition;
-  ReadBuffer(Chunk, 1);
+  Chunk := ReadByte;
   while ChunkShift < 63 do
   begin
     Result := Result or ((Chunk and $7F) shl ChunkShift);
     Inc(ChunkShift, 7);
     if Chunk and $80 = 0 then
       Break;
-    ReadBuffer(Chunk, 1);
+    Chunk := ReadByte;
   end;
   FPreviosPosition := SavePos;
-  FPreviosNativePosition := SavewNativePos;
-  FAbsolutePosition := SavePos;
-  if FDataStream is TDwarfStream then
-    FAbsolutePosition := FStartData + SavePos;
 end;
 
 function TDwarfStream.ReadWord: Word;
+var
+  Data: PByte;
 begin
-  ReadBuffer(Result, SizeOf(Result));
-end;
-
-procedure TDwarfStream.ReNew(ADataStream: TStream; AStartData,
-  ASize: Int64);
-begin
-  FDataStream := ADataStream;
-  FStartData := AStartData;
-  FEndData := FStartData + ASize;
-  FPosition := 0;
-  FSize := ASize;
-end;
-
-procedure TDwarfStream.ReNew(ASize: Int64);
-begin
-  ReNew(FDataStream, FStartData, ASize);
-end;
-
-procedure TDwarfStream.ReNew(AStartData, ASize: Int64);
-begin
-  ReNew(FDataStream, AStartData, ASize);
+  Data := InternalReadPointer(SizeOf(Result));
+  if Data <> nil then
+    Result := PWord(Data)^
+  else
+    ReadBuffer(Result, SizeOf(Result));
 end;
 
 function TDwarfStream.Seek(const Offset: Int64; Origin: TSeekOrigin): Int64;
 begin
-  UpdatePrevios;
+  FPreviosPosition := FPosition;
   case Origin of
     soBeginning: FPosition := Offset;
     soCurrent: Inc(FPosition, Offset);
-    soEnd: FPosition := Size + Offset;
+    soEnd: FPosition := FRangeSize + Offset;
   end;
   if FPosition < 0 then
     FPosition := 0;
-  if FPosition > FSize then
-    FPosition := FSize;
+  if FPosition > FRangeSize then
+    FPosition := FRangeSize;
   Result := FPosition;
 end;
 
 procedure TDwarfStream.SeekToEnd;
 begin
-  UpdatePrevios;
-  FDataStream.Position := FStartData + FSize;
-  FPosition := FSize;
+  FPreviosPosition := FPosition;
+  FPosition := FRangeSize;
 end;
 
-procedure TDwarfStream.UpdatePrevios;
+{$IFDEF FPC}
+procedure TDwarfStream.SetPosition(const Pos: Int64);
 begin
-  FAbsolutePosition := FPosition;
-  if FDataStream is TDwarfStream then
-    FAbsolutePosition := FStartData + FPosition;
-  FPreviosPosition := FPosition;
-  FPreviosNativePosition := GetNativePosition;
+  Seek(Pos, soBeginning);
+end;
+{$ENDIF}
+
+procedure TDwarfStream.SetBaseRange(AStartPosition, ALength: Int64);
+var
+  RootMemorySize: Int64;
+begin
+  if FSubRangeDepth > 0 then
+    raise EDwarfStreamException.CreateFmt(
+      'SetBaseRange called with %d open sub ranges', [FSubRangeDepth]);
+
+  if ALength < 0 then
+    ALength := 0;
+
+  FBaseStart := AStartPosition;
+  FRangeStart := AStartPosition;
+  FRangeSize := ALength;
+  FPosition := 0;
+  FPreviosPosition := 0;
+  FReadLimit := AStartPosition + ALength;
+
+  if FDataStream is TMemoryStream then
+  begin
+    FMemory := TMemoryStream(FDataStream).Memory;
+    RootMemorySize := TMemoryStream(FDataStream).Size;
+    if FReadLimit > RootMemorySize then
+      FReadLimit := RootMemorySize;
+  end
+  else
+    FMemory := nil;
+end;
+
+procedure TDwarfStream.Skip(ByteCount: Int64);
+begin
+  Seek(ByteCount, soFromCurrent);
 end;
 
 { TDwarfContext }
@@ -2182,7 +2603,7 @@ end;
 { TDwarfLinesUnit }
 
 procedure TDwarfLinesUnit.AddLine(ACtx: TDwarfContext;
-  AAddrVA: UInt64; AFileId: Word; ALine: DWORD; IsStmt: Boolean);
+  AAddrVA: ULONG_PTR64; AFileId: Word; ALine: DWORD; IsStmt: Boolean);
 var
   LineData: TLineData;
   SymbolData: TSymbolData;
@@ -2242,6 +2663,7 @@ end;
 function TDwarfLinesUnit.Load(ACtx: TDwarfContext): Boolean;
 var
   UnitStream: TDwarfStream;
+  UnitStart: Int64;
   Magic: DWORD;
   Header32: TDwarfLineNumberProgramHeader32;
   Header64: TDwarfLineNumberProgramHeader64;
@@ -2267,58 +2689,60 @@ begin
   Header32 := Default(TDwarfLineNumberProgramHeader32);
   Header64 := Default(TDwarfLineNumberProgramHeader64);
 
-  UnitStream := TDwarfStream.Create(ACtx.debug_line, ACtx.debug_line.Position, 0);
-  try
+  UnitStream := ACtx.debug_line;
+  UnitStart := ACtx.debug_line.Position;
 
-    //  In the 32-bit DWARF format, an initial length field (see Section 7.2.2) is an unsigned 32-bit
-    // integer (which must be less than 0xffffff00); in the 64-bit DWARF format, an initial
-    // length field is 96 bits in size, and has two parts:
-    // • The first 32-bits have the value 0xffffffff.
-    // • The following 64-bits contain the actual length represented as an unsigned 64-bit integer.
-    // This representation allows a DWARF consumer to dynamically detect that a DWARF section
-    // contribution is using the 64-bit format and to adapt its processing accordingly.
+  //  In the 32-bit DWARF format, an initial length field (see Section 7.2.2) is an unsigned 32-bit
+  // integer (which must be less than 0xffffff00); in the 64-bit DWARF format, an initial
+  // length field is 96 bits in size, and has two parts:
+  // • The first 32-bits have the value 0xffffffff.
+  // • The following 64-bits contain the actual length represented as an unsigned 64-bit integer.
+  // This representation allows a DWARF consumer to dynamically detect that a DWARF section
+  // contribution is using the 64-bit format and to adapt its processing accordingly.
 
-    ACtx.debug_line.ReadBuffer(Magic, SizeOf(Magic));
-    if Magic = Header64Magic then
-    begin
-      Header64.magic := Header64Magic;
-      ACtx.debug_line.ReadBuffer(Header64.unit_length, 19);
-      if Header64.unit_length = 0 then
-        Exit(False);
-      if Header64.version >= 4 then
-        ACtx.debug_line.ReadBuffer(Header64.maximum_operations_per_instruction, 6)
-      else
-        ACtx.debug_line.ReadBuffer(Header64.default_is_stmt, 5);
-      Inc(Header64.unit_length, SizeOf(Header64.unit_length) + SizeOf(Magic));
-      HeaderLength := SizeOf(Header64);
-    end
+
+  UnitStream.ReadBuffer(Magic, SizeOf(Magic));
+  if Magic = Header64Magic then
+  begin
+    Header64.magic := Header64Magic;
+    UnitStream.ReadBuffer(Header64.unit_length, 19);
+    if Header64.unit_length = 0 then
+      Exit(False);
+    if Header64.version >= 4 then
+      UnitStream.ReadBuffer(Header64.maximum_operations_per_instruction, 5)
     else
-    begin
-      Header32.unit_length := Magic;
-      if Header32.unit_length = 0 then
-        Exit(False);
-      ACtx.debug_line.ReadBuffer(Header32.version, 7);
-      if Header32.version >= 4 then
-        ACtx.debug_line.ReadBuffer(Header32.maximum_operations_per_instruction, 6)
-      else
-        ACtx.debug_line.ReadBuffer(Header32.default_is_stmt, 5);
-      Header64.Magic := 0;
-      Header64.unit_length := Header32.unit_length + SizeOf(Header32.unit_length);
-      Header64.version := Header32.version;
-      Header64.header_length := Header32.header_length;
-      Header64.minimum_instruction_length := Header32.minimum_instruction_length;
-      Header64.maximum_operations_per_instruction := Header32.maximum_operations_per_instruction;
-      Header64.default_is_stmt := Header32.default_is_stmt;
-      Header64.line_base := Header32.line_base;
-      Header64.line_range := Header32.line_range;
-      Header64.opcode_base := Header32.opcode_base;
-      HeaderLength := SizeOf(Header32);
-    end;
+      UnitStream.ReadBuffer(Header64.default_is_stmt, 4);
+    Inc(Header64.unit_length, SizeOf(Header64.unit_length) + SizeOf(Magic));
+    HeaderLength := UnitStream.Position - UnitStart;
+  end
+  else
+  begin
+    Header32.unit_length := Magic;
+    if Header32.unit_length = 0 then
+      Exit(False);
+    UnitStream.ReadBuffer(Header32.version, 7);
+    if Header32.version >= 4 then
+      UnitStream.ReadBuffer(Header32.maximum_operations_per_instruction, 5)
+    else
+      UnitStream.ReadBuffer(Header32.default_is_stmt, 4);
+    Header64.Magic := 0;
+    Header64.unit_length := Header32.unit_length + SizeOf(Header32.unit_length);
+    Header64.version := Header32.version;
+    Header64.header_length := Header32.header_length;
+    Header64.minimum_instruction_length := Header32.minimum_instruction_length;
+    Header64.maximum_operations_per_instruction := Header32.maximum_operations_per_instruction;
+    Header64.default_is_stmt := Header32.default_is_stmt;
+    Header64.line_base := Header32.line_base;
+    Header64.line_range := Header32.line_range;
+    Header64.opcode_base := Header32.opcode_base;
+    HeaderLength := UnitStream.Position - UnitStart;
+  end;
 
-    UnitStream.ReNew(Header64.unit_length);
+  UnitStream.BeginSubRange(UnitStart, Header64.unit_length);
+  try
     UnitStream.Position := HeaderLength;
 
-    if Header64.version = 5 then
+    if Header64.version >= 5 then
     begin
       UnitStream.SeekToEnd;
       Exit;
@@ -2329,12 +2753,6 @@ begin
 
     SetLength(OpcodeLen, Header64.opcode_base);
     UnitStream.ReadBuffer(OpcodeLen[1], Header64.opcode_base - 1);
-
-    // starting from the fifth one, changes appeared in the header, needs testing
-    // [ru] начиная с пятого в заголовке пошли изменения, надо тестировать
-
-    if Header64.version >= 5 then
-      RaiseNotImplemented(Header64.version);
 
     // we read the directories
     // [ru] читаем директории
@@ -2368,10 +2786,7 @@ begin
     // поэтому добавлю проверку
 
     if UnitStream.EOF then
-    begin
-      UnitStream.SeekToEnd;
       Exit;
-    end;
 
     opcode := UnitStream.ReadByte;
     while not UnitStream.EOF do
@@ -2749,7 +3164,7 @@ begin
       opcode := UnitStream.ReadByte;
     end;
   finally
-    UnitStream.Free;
+    UnitStream.EndSubRange;
   end;
 
 end;
@@ -2931,12 +3346,13 @@ end;
 procedure TDie.CalcTypeParam(AOwner: TDwarfInfoUnit;
   ADieList: TDieList; AAbsoluteAddrDict, AAddrDict: TAddrDict);
 var
-  Index: Integer;
+  Index, Count: Integer;
   Cursor: TDie;
 begin
   if ATypeID = 0 then Exit;
 
   Index := 0;
+  Count := 0;
   Cursor := Self;
   repeat
     if Cursor.ATypeIDIsAbsolute then
@@ -2960,6 +3376,9 @@ begin
       DW_TAG_base_type, DW_TAG_structure_type:
         ATypeSize := Cursor.ATypeSize;
     end;
+    Inc(Count);
+    if Count = 512 then
+      Break;
   until Cursor.ATypeID = 0;
 
   // all reference types are equal to the pointer size
@@ -3124,7 +3543,7 @@ begin
     Result := TDie.Create;
   end;
   Result.OffsetID := FDieOffsetInUnit;
-  Result.AbsoluteOffset := FStream.AbsolutePosition;
+  Result.AbsoluteOffset := FStream.PreviosPositionInBase;
   Result.Tag := AAbbrevDescr.Tag;
 end;
 
@@ -3393,6 +3812,7 @@ var
   Magic: DWORD;
   Header32: TDebugInfoProgramHeader32;
   HeaderLength: UInt64;
+  UnitStart: Int64;
 begin
   Result := True;
   FLoadedCount := 0;
@@ -3405,44 +3825,46 @@ begin
     Exit;
   end;
 
-  FStream := TDwarfStream.Create(Ctx.debug_info, Ctx.debug_info.Position, 0);
-  try
+  FStream := Ctx.debug_info;
+  UnitStart := FStream.Position;
 
-    // A 4-byte or 12-byte unsigned integer representing the length of the .debug_info
-    // contribution for that compilation unit, not including the length field itself. In the 32-bit
-    // DWARF format, this is a 4-byte unsigned integer (which must be less than 0xffffff00); in
-    // the 64-bit DWARF format, this consists of the 4-byte value 0xffffffff followed by an 8-
-    // byte unsigned integer that gives the actual length (see Section 7.4).
 
-    Ctx.debug_info.ReadBuffer(Magic, SizeOf(Magic));
-    if Magic = Header64Magic then
-    begin
-      FHeader64.magic := Header64Magic;
-      Ctx.debug_info.ReadBuffer(FHeader64.unit_length, SizeOf(FHeader64) - SizeOf(Magic));
-      if FHeader64.unit_length = 0 then
-        Exit(False);
-      Inc(FHeader64.unit_length, SizeOf(FHeader64.unit_length) + SizeOf(Magic));
-      HeaderLength := SizeOf(FHeader64);
-    end
-    else
-    begin
-      Header32.unit_length := Magic;
-      if Header32.unit_length = 0 then
-        Exit(False);
-      Ctx.debug_info.ReadBuffer(Header32.version, SizeOf(Header32) - SizeOf(Magic));
-      FHeader64.Magic := 0;
-      FHeader64.unit_length := Header32.unit_length + SizeOf(Header32.unit_length);
-      FHeader64.version := Header32.version;
-      FHeader64.debug_abbrev_offset := Header32.debug_abbrev_offset;
-      FHeader64.address_size := Header32.address_size;
-      HeaderLength := SizeOf(Header32);
-    end;
+  // A 4-byte or 12-byte unsigned integer representing the length of the .debug_info
+  // contribution for that compilation unit, not including the length field itself. In the 32-bit
+  // DWARF format, this is a 4-byte unsigned integer (which must be less than 0xffffff00); in
+  // the 64-bit DWARF format, this consists of the 4-byte value 0xffffffff followed by an 8-
+  // byte unsigned integer that gives the actual length (see Section 7.4).
+
+  FStream.ReadBuffer(Magic, SizeOf(Magic));
+  if Magic = Header64Magic then
+  begin
+    FHeader64.magic := Header64Magic;
+    FStream.ReadBuffer(FHeader64.unit_length, SizeOf(FHeader64) - SizeOf(Magic));
+    if FHeader64.unit_length = 0 then
+      Exit(False);
+    Inc(FHeader64.unit_length, SizeOf(FHeader64.unit_length) + SizeOf(Magic));
+    HeaderLength := SizeOf(FHeader64);
+  end
+  else
+  begin
+    Header32.unit_length := Magic;
+    if Header32.unit_length = 0 then
+      Exit(False);
+    FStream.ReadBuffer(Header32.version, SizeOf(Header32) - SizeOf(Magic));
+    FHeader64.Magic := 0;
+    FHeader64.unit_length := Header32.unit_length + SizeOf(Header32.unit_length);
+    FHeader64.version := Header32.version;
+    FHeader64.debug_abbrev_offset := Header32.debug_abbrev_offset;
+    FHeader64.address_size := Header32.address_size;
+    HeaderLength := SizeOf(Header32);
+  end;
 
     {$message 'подрубить как появится пятый заголовок'}
 //    if not (FHeader64.address_size in [4, 8]) then
 //      RaiseInternal(Format('Unexpected header address_size %d', [FHeader64.address_size]));
 
-    FStream.ReNew(FHeader64.unit_length);
+  FStream.BeginSubRange(UnitStart, FHeader64.unit_length);
+  try
 
     if FHeader64.version < 5 then
     begin
@@ -3472,7 +3894,7 @@ begin
     end;
 
   finally
-    FStream.Free;
+    FStream.EndSubRange;
   end;
 end;
 
@@ -3654,7 +4076,7 @@ begin
     Exit;
   end;
 
-  FLocationStream.ReNew(ASize);
+  FLocationStream.SetBaseRange(0, ASize);
   repeat
     Opcode := FLocationStream.ReadByte;
     Include(Result.OperandSet, Opcode);
@@ -3788,7 +4210,7 @@ begin
   begin
 
     FDieOffsetInUnit := FStream.PreviosPosition;
-    FDieOffsetInImage := FStream.PreviosNativePosition;
+    FDieOffsetInImage := FStream.PreviosPositionInStream;
 
     if (AbbrevIndex = 0) or (AbbrevIndex > FAbbrevDescrList.Count) then
       RaiseInternal('Unexpected Tag Index ' + IntToStr(AbbrevIndex));
@@ -3894,7 +4316,7 @@ var
   SLeb: Int64;
   Indirect: Boolean;
 begin
-  FillChar(pBuff^, 0, ASize);
+  FillChar(pBuff^, ASize, 0);
   AForm := Attribute.Form;
   repeat
     Indirect := False;
@@ -3923,7 +4345,7 @@ begin
         LoadBlock(FStream.ReadWord);
 
       DW_FORM_block4:
-        LoadBlock(FStream.ReadDWORD);
+        LoadBlock(FStream.ReadUInt32);
 
       DW_FORM_data2,
       DW_FORM_ref2,
@@ -4069,7 +4491,7 @@ begin
         FStream.Seek(FStream.ReadWord, soCurrent);
 
       DW_FORM_block4:
-        FStream.Seek(FStream.ReadDWORD, soCurrent);
+        FStream.Seek(FStream.ReadUInt32, soCurrent);
 
       DW_FORM_string:
         FStream.ReadPAnsiChar;
@@ -4183,7 +4605,7 @@ var
   AUnit: TDwarfInfoUnit;
   DieList: TDieList;
   AAbsoluteDict: TAddrDict;
-  I, LoadIndex, Part: Integer;
+  I, LoadIndex, Part, DieCountBeforeUnit: Integer;
   {$IFDEF USE_PROFILING}
   sw: TStopwatch;
   {$ENDIF}
@@ -4204,8 +4626,13 @@ begin
         {$IFDEF USE_PROFILING}
         sw := TStopwatch.StartNew;
         {$ENDIF}
+        DieCountBeforeUnit := DieList.Count;
         if not AUnit.Load(Ctx, DieList) then
-          FreeAndNil(AUnit)
+        begin
+          while DieList.Count > DieCountBeforeUnit do
+            DieList.Delete(DieList.Count - 1);
+          FreeAndNil(AUnit);
+        end
         else
           FUnitInfos.Add(AUnit);
         {$IFDEF USE_PROFILING}
@@ -4553,6 +4980,874 @@ begin
     AUnitPath := Copy(AUnitName, I, Length(AUnitName) - I - Length(TmpName));
     AUnitName := TmpName;
   end;
+end;
+
+{ TExceptionFramesLoader }
+
+constructor TExceptionFramesLoader.Create(ACtx: TDwarfContext);
+begin
+  if not ACtx.Image.GetIs64Image then
+    raise Exception.Create('32-bit images are not supported');
+  FCtx := ACtx;
+  FCfiStack := TStack<TCallFrameInformationRow>.Create;
+  FCieDict := TDictionary<Int64, TCommonInformationEntry>.Create;
+  FFdeList := TList<TFrameDescriptionEntry>.Create(
+    TComparer<TFrameDescriptionEntry>.Construct(
+    function (const A, B: TFrameDescriptionEntry): Integer
+    begin
+      if A.StartAddress < B.StartAddress then
+        Result := -1
+      else
+        if A.StartAddress = B.StartAddress then
+          Result := 0
+        else
+          Result := 1;
+    end));
+end;
+
+destructor TExceptionFramesLoader.Destroy;
+begin
+  FFdeList.Free;
+  FCieDict.Free;
+  FCfiStack.Free;
+  inherited;
+end;
+
+function TExceptionFramesLoader.EvaluateCfaExpression(
+  const CfiRow: TCallFrameInformationRow; const Registers: TRegisters;
+  ReadPtrCallback: TReadPTR64; out CFA: TCanonicalFrameAddress): Boolean;
+begin
+  Result := EvaluateExpression(CfiRow.CieId, CfiRow.CfaExpression,
+    Registers, [], ReadPtrCallback, CFA);
+end;
+
+function TExceptionFramesLoader.EvaluateExpression(CieId: Int64;
+  const Expression: TExpressionLocation; const Registers: TRegisters;
+  const InitialStackValues: array of ULONG_PTR64; ReadPtrCallback: TReadPTR64;
+  out RuleResult: ULONG_PTR64): Boolean;
+
+  function GetRegisterValue(DwarfRegister: Integer; out Value: ULONG_PTR64): Boolean;
+  begin
+    Result := True;
+    case DwarfRegister of
+      DW_REG_RBP:
+      begin
+        Value := Registers.BP;
+        Result := Registers.IsBPKnown;
+      end;
+      DW_REG_RSP: Value := Registers.SP;
+      DW_REG_RETURN_ADDRESS: Value := Registers.PC;
+    else
+      Result := False;
+    end;
+  end;
+
+var
+  EntryStream: TDwarfStream;
+  RuleStack: TStack<ULONG_PTR64>;
+  StackValue, LeftOperand, RightOperand: ULONG_PTR64;
+  Opcode: Byte;
+begin
+  Result := False;
+  RuleResult := 0;
+  EntryStream := GetCieIdStream(CieId).BeginSubRange(Expression.Start, Expression.Length);
+  try
+    RuleStack := TStack<ULONG_PTR64>.Create;
+    try
+      for StackValue in InitialStackValues do
+        RuleStack.Push(StackValue);
+      while not EntryStream.EOF do
+      begin
+        Opcode := EntryStream.ReadByte;
+        case Opcode of
+          DW_OP_deref:
+          begin
+            if RuleStack.Count = 0 then Exit;
+            StackValue := RuleStack.Pop;
+            ReadPtrCallback(StackValue, StackValue);
+            RuleStack.Push(StackValue);
+          end;
+          DW_OP_const1u: RuleStack.Push(EntryStream.ReadByte);
+          DW_OP_const1s: RuleStack.Push(ULONG_PTR64(EntryStream.ReadShortInt));
+          DW_OP_const2u: RuleStack.Push(EntryStream.ReadWord);
+          DW_OP_const2s: RuleStack.Push(ULONG_PTR64(EntryStream.ReadSmallInt));
+          DW_OP_const4u: RuleStack.Push(EntryStream.ReadUInt32);
+          DW_OP_const4s: RuleStack.Push(ULONG_PTR64(EntryStream.ReadInt32));
+          DW_OP_constu: RuleStack.Push(EntryStream.ReadULEB128);
+          DW_OP_consts: RuleStack.Push(ULONG_PTR64(EntryStream.ReadLEB128));
+          DW_OP_dup:
+          begin
+            if RuleStack.Count = 0 then Exit;
+            StackValue := RuleStack.Pop;
+            RuleStack.Push(StackValue);
+            RuleStack.Push(StackValue);
+          end;
+          DW_OP_drop:
+          begin
+            if RuleStack.Count = 0 then Exit;
+            RuleStack.Pop;
+          end;
+          DW_OP_and, DW_OP_minus, DW_OP_plus, DW_OP_shl, DW_OP_shr,
+          DW_OP_eq, DW_OP_ge, DW_OP_gt, DW_OP_le, DW_OP_lt, DW_OP_ne:
+          begin
+            if RuleStack.Count < 2 then Exit;
+            RightOperand := RuleStack.Pop;
+            LeftOperand := RuleStack.Pop;
+            {$PUSHOPT}{$Q-}
+            case Opcode of
+              DW_OP_and: LeftOperand := LeftOperand and RightOperand;
+              DW_OP_minus: LeftOperand := LeftOperand - RightOperand;
+              DW_OP_plus: LeftOperand := LeftOperand + RightOperand;
+              DW_OP_shl: LeftOperand := LeftOperand shl RightOperand;
+              DW_OP_shr: LeftOperand := LeftOperand shr RightOperand;
+              DW_OP_eq: LeftOperand := Ord(LeftOperand = RightOperand);
+              DW_OP_ge: LeftOperand := Ord(Int64(LeftOperand) >= Int64(RightOperand));
+              DW_OP_gt: LeftOperand := Ord(Int64(LeftOperand) > Int64(RightOperand));
+              DW_OP_le: LeftOperand := Ord(Int64(LeftOperand) <= Int64(RightOperand));
+              DW_OP_lt: LeftOperand := Ord(Int64(LeftOperand) < Int64(RightOperand));
+              DW_OP_ne: LeftOperand := Ord(LeftOperand <> RightOperand);
+            end;
+            {$POPOPT}
+            RuleStack.Push(LeftOperand);
+          end;
+          DW_OP_plus_uconst:
+          begin
+            if RuleStack.Count = 0 then Exit;
+            StackValue := RuleStack.Pop;
+            {$PUSHOPT}{$Q-}
+            Inc(StackValue, EntryStream.ReadULEB128);
+            {$POPOPT}
+            RuleStack.Push(StackValue);
+          end;
+          DW_OP_lit0..DW_OP_lit31: RuleStack.Push(Opcode - DW_OP_lit0);
+          DW_OP_breg0..DW_OP_breg31:
+          begin
+            if not GetRegisterValue(Opcode - DW_OP_breg0, LeftOperand) then Exit;
+            {$PUSHOPT}{$Q-}
+            LeftOperand := ULONG_PTR64(Int64(LeftOperand) + EntryStream.ReadLEB128);
+            {$POPOPT}
+            RuleStack.Push(LeftOperand);
+          end;
+        else
+          Exit;
+        end;
+      end;
+      if RuleStack.Count = 0 then Exit;
+      RuleResult := RuleStack.Pop;
+      Result := True;
+    finally
+      RuleStack.Free;
+    end;
+  finally
+    EntryStream.EndSubRange;
+  end;
+end;
+
+function TExceptionFramesLoader.EvaluateRegisterExpression(CieId: Int64;
+  const Rule: TRule; const Registers: TRegisters; CFA: TCanonicalFrameAddress;
+  ReadPtrCallback: TReadPTR64; out RuleResult: ULONG_PTR64): Boolean;
+begin
+  RuleResult := 0;
+  if not (Rule.Kind in [rkMemExpr, rkValExpr]) then Exit(False);
+  Result := EvaluateExpression(CieId, Rule.Expression, Registers,
+    [CFA], ReadPtrCallback, RuleResult);
+end;
+
+function TExceptionFramesLoader.ExecuteCFA(const Cie: TCommonInformationEntry;
+  var State: TCfaProgramState; Stream: TDwarfStream): Boolean;
+
+  procedure AdvanceLocation(DeltaInCodeUnits: ULONG_PTR64);
+  var
+    NewLocation: ULONG_PTR64;
+  begin
+    NewLocation := State.CurrentLocation + DeltaInCodeUnits * Cie.CodeAlignment;
+    if State.StopAtTargetLocation and (NewLocation > State.TargetLocation) then
+    begin
+      FCfiStack.Clear;
+      Stream.SeekToEnd;
+    end
+    else
+      State.CurrentLocation := NewLocation;
+  end;
+
+  // CFA + Offset
+  procedure SetRule(RegisterId: UInt64; Kind: TRuleKind; Offset: Int64);
+  begin
+    if RegisterId <= DW_REG_RETURN_ADDRESS then // registers with higher numbers (xmm, etc.) are not needed
+    begin
+      State.Row.RegisterRules[RegisterId].Kind := Kind;
+      State.Row.RegisterRules[RegisterId].Offset := Offset;
+    end;
+  end;
+
+  // DWARF
+  procedure SetExpressionRule(RegisterId: UInt64; Kind: TRuleKind; ExpressionStart, ExpressionLength: Integer);
+  begin
+    if RegisterId <= DW_REG_RETURN_ADDRESS then
+    begin
+      State.Row.RegisterRules[RegisterId].Kind := Kind;
+      State.Row.RegisterRules[RegisterId].Expression.Start := ExpressionStart;
+      State.Row.RegisterRules[RegisterId].Expression.Length := ExpressionLength;
+    end;
+  end;
+
+const
+  DwCfaHighBitsMask = $C0;
+  DwCfaLowBitsMask = $3F;
+var
+  Opcode, OpcodeLowBits: Byte;
+  RegisterNumber, OtherRegisterNumber: UInt64;
+  ExpressionLength: Integer;
+begin
+  Result := False;
+
+  // https://github.com/gcc-mirror/gcc/blob/master/libgcc/unwind-dw2-execute_cfa.h
+
+  while not Stream.EOF do
+  begin
+    Opcode := Stream.ReadByte;
+    OpcodeLowBits := Opcode and DwCfaLowBitsMask;
+    case Opcode and DwCfaHighBitsMask of
+
+      // Move the current address forward by (low 6 bits * CodeAlignment).
+      // Every rule that follows applies from the new address on.
+
+      DW_CFA_advance_loc: AdvanceLocation(OpcodeLowBits);
+
+      // The register (low 6 bits) is saved in memory at CFA + N * DataAlignment,
+      // DataAlignment is usually -8, so N = 2 means CFA-16.
+
+      DW_CFA_offset:
+      begin
+        RegisterNumber := OpcodeLowBits;
+        SetRule(RegisterNumber, rkMemOffset, Int64(Stream.ReadULEB128) * Cie.DataAlignment);
+      end;
+
+      // Set the rule of the register (low 6 bits) back to what it was after the
+      // CIE program (State.InitialRow). Typical in an epilogue: "pop rbp" drops the rbp save rule.
+
+      DW_CFA_restore:
+      begin
+        if OpcodeLowBits <= DW_REG_RETURN_ADDRESS then
+          State.Row.RegisterRules[OpcodeLowBits] := State.InitialRow.RegisterRules[OpcodeLowBits];
+      end;
+
+    else
+      case OpcodeLowBits of
+        DW_CFA_nop: ;
+
+        // Set the current address to an absolute value (encoding from
+        // Cie.FdePointerEncoding) instead of an advance.
+
+        DW_CFA_set_loc:
+        begin
+          State.CurrentLocation := ReadEncodedPointer(Cie.FdePointerEncoding, Stream);
+          if State.StopAtTargetLocation and (State.CurrentLocation > State.TargetLocation) then
+          begin
+            FCfiStack.Clear;
+            Stream.SeekToEnd;
+          end;
+        end;
+
+        // Same as DW_CFA_advance_loc
+
+        DW_CFA_advance_loc1: AdvanceLocation(Stream.ReadByte);
+        DW_CFA_advance_loc2: AdvanceLocation(Stream.ReadWord);
+        DW_CFA_advance_loc4: AdvanceLocation(Stream.ReadUInt32);
+
+        // Same as DW_CFA_offset, but the register number is a separate LEB128
+        // (needed when it does not fit in 6 bits), then the offset N: address = CFA + N * DataAlignment.
+
+        DW_CFA_offset_extended:
+        begin
+          RegisterNumber := Stream.ReadULEB128;
+          SetRule(RegisterNumber, rkMemOffset, Int64(Stream.ReadULEB128) * Cie.DataAlignment);
+        end;
+
+        // Same as DW_CFA_restore, but the register number is a separate LEB128.
+
+        DW_CFA_restore_extended:
+        begin
+          RegisterNumber := Stream.ReadULEB128;
+          if RegisterNumber <= DW_REG_RETURN_ADDRESS then
+            State.Row.RegisterRules[RegisterNumber] := State.InitialRow.RegisterRules[RegisterNumber];
+        end;
+
+        // The register value cannot be recovered. For the return address register
+        // (RIP) this ends the call chain (_start, clone, FPC main).
+        // For others it means "value unknown".
+
+        DW_CFA_undefined: SetRule(Stream.ReadULEB128, rkUndef, 0);
+
+        // The caller's register has the same value as in this frame
+        // (the callee did not change it). Usually describes callee-saved registers.
+
+        DW_CFA_same_value: SetRule(Stream.ReadULEB128, rkSame, 0);
+
+        // The caller's value of register R1 currently lives in another register R2.
+        // Example: the return address is temporarily moved to r10.
+
+        DW_CFA_register:
+        begin
+          RegisterNumber := Stream.ReadULEB128;
+          OtherRegisterNumber := Stream.ReadULEB128;
+          SetRule(RegisterNumber, rkRegister, 0);
+          if RegisterNumber <= DW_REG_RETURN_ADDRESS then
+            State.Row.RegisterRules[RegisterNumber].OtherRegister := Integer(OtherRegisterNumber);
+        end;
+
+        // Push the whole current row (CFA and all register rules) on a stack.
+        // Compilers emit it before a mid-function epilogue.
+
+        DW_CFA_remember_state: FCfiStack.Push(State.Row);
+
+        // Pop the last saved row and make it current. Placed after an epilogue
+        // so the code that follows (after ret) is described as it was before the epilogue.
+
+        DW_CFA_restore_state:
+        begin
+          if FCfiStack.Count = 0 then Exit;
+          State.Row := FCfiStack.Pop;
+        end;
+
+        // CFA = register value + offset
+        // Example: at function entry "def_cfa = rsp + 8".
+
+        DW_CFA_def_cfa:
+        begin
+          State.Row.CfaKind := ckRegisterPlusOffset;
+          State.Row.CfaRegister := Integer(Stream.ReadULEB128);
+          State.Row.CfaOffset := Int64(Stream.ReadULEB128);
+        end;
+
+        // Change only the CFA register, the offset stays as it was.
+        // Example: after "mov rbp, rsp" the CFA is computed from rbp.
+
+        DW_CFA_def_cfa_register:
+        begin
+          State.Row.CfaKind := ckRegisterPlusOffset;
+          State.Row.CfaRegister := Integer(Stream.ReadULEB128);
+        end;
+
+        // Change only the CFA offset, the register stays as it was.
+        // Example: after "push rbp" the offset grows from 8 to 16.
+        // CfaKind is left alone: the command only makes sense when the CFA
+        // is already defined as "register + offset".
+
+        DW_CFA_def_cfa_offset: State.Row.CfaOffset := Int64(Stream.ReadULEB128);
+
+        // The CFA is given by a DWARF expression.
+        // The body is not run here, only its location is stored.
+        // It is evaluated later, once register values are known.
+
+        DW_CFA_def_cfa_expression:
+        begin
+          ExpressionLength := Integer(Stream.ReadULEB128);
+          State.Row.CfaKind := ckExpression;
+          State.Row.CfaExpression.Start := Stream.PositionInBase;
+          State.Row.CfaExpression.Length := ExpressionLength;
+          Stream.Skip(ExpressionLength);
+        end;
+
+        // The address where the register is saved is computed by an expression.
+
+        DW_CFA_expression:
+        begin
+          RegisterNumber := Stream.ReadULEB128;
+          ExpressionLength := Integer(Stream.ReadULEB128);
+          SetExpressionRule(RegisterNumber, rkMemExpr, Stream.PositionInBase, ExpressionLength);
+          Stream.Skip(ExpressionLength);
+        end;
+
+        // Like DW_CFA_offset_extended, but the offset N is signed
+
+        DW_CFA_offset_extended_sf:
+        begin
+          RegisterNumber := Stream.ReadULEB128;
+          SetRule(RegisterNumber, rkMemOffset, Stream.ReadLEB128 * Cie.DataAlignment);
+        end;
+
+        // Like DW_CFA_def_cfa, but the offset is signed
+
+        DW_CFA_def_cfa_sf:
+        begin
+          State.Row.CfaKind := ckRegisterPlusOffset;
+          State.Row.CfaRegister := Integer(Stream.ReadULEB128);
+          State.Row.CfaOffset := Stream.ReadLEB128 * Cie.DataAlignment;
+        end;
+
+        // Like DW_CFA_def_cfa_offset, but the offset is signed
+
+        DW_CFA_def_cfa_offset_sf: State.Row.CfaOffset := Stream.ReadLEB128 * Cie.DataAlignment;
+
+        // The register VALUE equals CFA + N * DataAlignment
+        // Unlike DW_CFA_offset, where this is the address to read the value from.
+
+        DW_CFA_val_offset:
+        begin
+          RegisterNumber := Stream.ReadULEB128;
+          SetRule(RegisterNumber, rkValOffset, Int64(Stream.ReadULEB128) * Cie.DataAlignment);
+        end;
+
+        // Like DW_CFA_val_offset, but the offset is signed
+
+        DW_CFA_val_offset_sf:
+        begin
+          RegisterNumber := Stream.ReadULEB128;
+          SetRule(RegisterNumber, rkValOffset, Stream.ReadLEB128 * Cie.DataAlignment);
+        end;
+
+        // Like DW_CFA_expression, but the expression yields not the ADDRESS where
+        // the register value is stored, but the caller's register VALUE itself.
+
+        DW_CFA_val_expression:
+        begin
+          RegisterNumber := Stream.ReadULEB128;
+          ExpressionLength := Integer(Stream.ReadULEB128);
+          SetExpressionRule(RegisterNumber, rkValExpr, Stream.PositionInBase, ExpressionLength);
+          Stream.Skip(ExpressionLength);
+        end;
+
+        // GNU extension: size of the arguments pushed on the stack (used by
+        // exception handling). Not needed for unwinding: the LEB128 operand is read and discarded.
+
+        DW_CFA_GNU_args_size: Stream.ReadULEB128;
+
+        // GNU extension (legacy): like offset_extended, but N is
+        // unsigned and negated: address = CFA - N * DataAlignment
+
+        DW_CFA_GNU_negative_offset_extended:
+        begin
+          RegisterNumber := Stream.ReadULEB128;
+          SetRule(RegisterNumber, rkValOffset, -Int64(Stream.ReadULEB128) * Cie.DataAlignment);
+        end;
+
+      else
+
+        // unknown opcode: we do not know the length of its operands,
+        // so we cannot keep reading - stop.
+
+        Stream.SeekToEnd;
+        Exit;
+
+      end;
+    end;
+  end;
+
+  Result := FCfiStack.Count = 0;
+end;
+
+function TExceptionFramesLoader.ExecuteCfaProgramForPc(AddrVA: ULONG_PTR64;
+  out CfiRow: TCallFrameInformationRow;
+  out Cie: TCommonInformationEntry): Boolean;
+var
+  Fde: TFrameDescriptionEntry;
+  EntryStream: TDwarfStream;
+  State: TCfaProgramState;
+begin
+  CfiRow := Default(TCallFrameInformationRow);
+  Cie := Default(TCommonInformationEntry);
+  State := Default(TCfaProgramState);
+
+  AddrVA := FCtx.Image.RestoreBase(AddrVA);
+  Result := FindFDE(AddrVA, Fde) and FCieDict.TryGetValue(Fde.CieId, Cie);
+  if not Result then Exit;
+  FCfiStack.Clear;
+
+  EntryStream := GetCieIdStream(Fde.CieId);
+  EntryStream.BeginSubRange(Cie.InstructionsStart, Cie.InstructionsEnd - Cie.InstructionsStart);
+  try
+    State.TargetLocation := AddrVA;
+    Result := ExecuteCFA(Cie, State, EntryStream);
+    if not Result then Exit;
+  finally
+    EntryStream.EndSubRange;
+  end;
+
+  State.InitialRow := State.Row;
+  State.CurrentLocation := Fde.StartAddress;
+  State.StopAtTargetLocation := True;
+  EntryStream.BeginSubRange(Fde.InstructionsStart, Fde.InstructionsEnd - Fde.InstructionsStart);
+  try
+    Result := ExecuteCFA(Cie, State, EntryStream);
+    if not Result then Exit;
+  finally
+    EntryStream.EndSubRange;
+  end;
+  CfiRow := State.Row;
+  CfiRow.CieId := Fde.CieId;
+end;
+
+function TExceptionFramesLoader.ExpressionBytes(CieId: Int64;
+  const Expression: TExpressionLocation): TBytes;
+var
+  EntryStream: TDwarfStream;
+begin
+  EntryStream := GetCieIdStream(CieId).BeginSubRange(Expression.Start, Expression.Length);
+  try
+    SetLength(Result, EntryStream.Size);
+    EntryStream.ReadBuffer(Result[0], EntryStream.Size);
+  finally
+    EntryStream.EndSubRange;
+  end;
+end;
+
+function TExceptionFramesLoader.FindFDE(AddrVA: ULONG_PTR64;
+  out Fde: TFrameDescriptionEntry): Boolean;
+var
+  Idx: NativeInt;
+begin
+  Fde := Default(TFrameDescriptionEntry);
+  Fde.StartAddress := AddrVA;
+  if FFdeList.BinarySearch(Fde, Idx) then
+    Fde := FFdeList[Idx]
+  else
+    if Idx > 0 then
+      Fde := FFdeList[Idx - 1];
+  Result := (Fde.StartAddress <= AddrVA) and (Fde.EndAddress > AddrVA);
+end;
+
+function TExceptionFramesLoader.GetCieIdEntryOffset(CieId: Int64): Int64;
+begin
+  Result := CieId and not CieIdSectionMask;
+end;
+
+function TExceptionFramesLoader.GetFde(Index: Integer): TFrameDescriptionEntry;
+begin
+  Result := FFdeList[Index];
+end;
+
+function TExceptionFramesLoader.GetFdeCount: Integer;
+begin
+  Result := FFdeList.Count;
+end;
+
+function TExceptionFramesLoader.GetCieIdStream(
+  CieId: Int64): TDwarfStream;
+begin
+  if CieId and CieIdSectionMask = 0 then
+    Result := FCtx.debug_frame
+  else
+    Result := FCtx.eh_frame
+end;
+
+function TExceptionFramesLoader.Load: TExceptionFramesLoadResult;
+var
+  LoadSectionCnt: Integer;
+begin
+  try
+    LoadSectionCnt := 0;
+    if ParseFrameSection(FCtx.debug_frame, False) then
+      Inc(LoadSectionCnt);
+    if ParseFrameSection(FCtx.eh_frame, True) then
+      Inc(LoadSectionCnt);
+    if LoadSectionCnt > 0 then
+      Result := eflrDone
+    else
+      Result := eflrNoData;
+  except
+    Result := eflrError;
+  end;
+end;
+
+function TExceptionFramesLoader.MakeCieID(IsEhFrame: Boolean;
+  EntryOffset: Int64): Int64;
+begin
+  Result := Int64(IsEhFrame) shl 63 + GetCieIdEntryOffset(EntryOffset);
+end;
+
+procedure TExceptionFramesLoader.ParseCIE(CieId: Int64; Stream: TDwarfStream);
+var
+  Cie: TCommonInformationEntry;
+  Version, PersonalityEncoding: Byte;
+  Augmentation: string;
+  AugmentationDataLength: UInt64;
+  I: Integer;
+begin
+  Cie := Default(TCommonInformationEntry);
+  Version := Stream.ReadByte;
+  Augmentation := Stream.ReadString;
+  Cie.HasAugmentationData := (Augmentation <> '') and (Augmentation[1] = 'z');
+
+  // https://github.com/gcc-mirror/gcc/blob/master/libgcc/unwind-dw2.c#L428
+  if Augmentation.StartsWith('eh') then
+    Stream.Skip(TargetPointerSize);
+
+  if Version >= 4 then
+  begin
+    // .debug_frame only
+    Stream.ReadByte; // address_size
+    Stream.ReadByte; // segment_size
+  end;
+
+  Cie.CodeAlignment := Stream.ReadULEB128;
+  Cie.DataAlignment := Stream.ReadLEB128;
+
+  if Version = 1 then
+    Cie.ReturnAddressRegister := Stream.ReadByte
+  else
+    Cie.ReturnAddressRegister := Stream.ReadLEB128;
+
+  if Cie.HasAugmentationData then
+  begin
+    AugmentationDataLength := Stream.ReadULEB128;
+    Stream.BeginSubRange(AugmentationDataLength);
+    try
+      for I := 2 to Length(Augmentation) do
+      begin
+        case Augmentation[I] of
+
+          // The argument in the Augmentation Data of the CIE is 1-byte and represents the pointer
+          // encoding used for the argument in the Augmentation Data of the FDE, which is the address
+          // of a language-specific data area (LSDA).
+          // The size of the LSDA pointer is specified by the pointer encoding used
+
+          'L': Stream.ReadByte; // skip
+
+          // If present, it indicates the presence of two arguments in the Augmentation Data of the CIE.
+          // The first argument is 1-byte and represents the pointer encoding used for the second argument,
+          // which is the address of a personality routine handler.
+
+          'P': // skip
+          begin
+            PersonalityEncoding := Stream.ReadByte;
+            ReadEncodedPointer(PersonalityEncoding, Stream);
+          end;
+
+          // 1 byte argument that represents the pointer encoding
+          // for the address pointers used in the FDE
+
+          'R': Cie.FdePointerEncoding := Stream.ReadByte;
+
+          'S': Cie.IsSignalFrame := True;
+
+        end;
+      end;
+      Stream.SeekToEnd;
+    finally
+      Stream.EndSubRange;
+    end;
+  end;
+  Cie.InstructionsStart := Stream.PositionInBase;
+  Stream.SeekToEnd;
+  Cie.InstructionsEnd := Stream.PositionInBase;
+  FCieDict.Add(CieId, Cie);
+end;
+
+procedure TExceptionFramesLoader.ParseFDE(CieId: Int64; Stream: TDwarfStream);
+var
+  Fde: TFrameDescriptionEntry;
+  Cie: TCommonInformationEntry;
+  StreamPos: Int64;
+  SectionData: TSectionData;
+begin
+  Fde := Default(TFrameDescriptionEntry);
+
+  case FFdeCieOffsetMode of
+    dcomUnknow:
+    begin
+      if not FCieDict.TryGetValue(CieId, Cie) then
+      begin
+        Stream.SeekToEnd;
+        Exit;
+      end;
+      StreamPos := Stream.Position;
+      Fde.StartAddress := ReadEncodedPointer(Cie.FdePointerEncoding, Stream);
+      Fde.StartAddress := FCtx.Image.VaToRva(Fde.StartAddress);
+      if FCtx.Image.GetSectionData(Fde.StartAddress, SectionData) and SectionData.Execute then
+      begin
+        FFdeCieOffsetMode := dcomInt32;
+        Stream.Position := StreamPos;
+      end
+      else
+      begin
+        FFdeCieOffsetMode := dcomInt64;
+        Stream.Position := StreamPos;
+        CieId := Int64(Int64(Stream.ReadUInt32) shl 32 + CieId);
+      end;
+    end;
+    dcomInt32: ;
+    dcomInt64: CieId := Int64(Int64(Stream.ReadUInt32) shl 32 + CieId);
+  end;
+
+  if FCieDict.TryGetValue(CieId, Cie) then
+  begin
+    Fde.CieId := CieId;
+    Fde.StartAddress := ReadEncodedPointer(Cie.FdePointerEncoding, Stream);
+    Fde.EndAddress := Fde.StartAddress +
+      ReadEncodedPointer(Cie.FdePointerEncoding and $F, Stream);
+
+    if Fde.StartAddress = Fde.EndAddress then
+    begin
+      Stream.SeekToEnd;
+      Exit;
+    end;
+
+    // skip language-specific data area (LSDA)
+    if Cie.HasAugmentationData then
+      Stream.Skip(Stream.ReadULEB128);
+
+    Fde.InstructionsStart := Stream.PositionInBase;
+    Stream.SeekToEnd;
+    Fde.InstructionsEnd := Stream.PositionInBase;
+    FFdeList.Add(Fde);
+  end
+  else
+    Stream.SeekToEnd;
+end;
+
+function TExceptionFramesLoader.ParseFrameSection(
+  Stream: TDwarfStream; IsEhFrame: Boolean): Boolean;
+var
+  BeforeLoadCnt, EntryStart, EntryLength, IdFieldPosition: Int64;
+  EntryId: UInt32;
+begin
+
+  // https://www.linuxbase.org/betaspecs/lsb/LSB-Core-generic/LSB-Core-generic/ehframechpt.html
+
+  if Stream = nil then Exit(False);
+
+  // = [EN] ====================================================================
+
+  // FPC 3.2.2 writes the CIE pointer in every FDE of the .debug_frame section as 8 bytes, although
+  // the DWARF 32-bit format requires 4 (trunk already writes 4). The data carries no marker of
+  // which size is used, so it is detected on the first FDE of the section (dcomUnknow): if the
+  // 32-bit function start address read right after a 4-byte pointer does not fall into an
+  // executable section, the pointer is 8 bytes long (dcomInt64). The detected mode is then
+  // reused for all remaining FDEs of the same section.
+  // .eh_frame is written by gcc/as/ld, which follow the standard, so it is always 4 bytes
+  // and no detection is needed (dcomInt32).
+  // The mode is reset at the start of every section, because the sections may have been
+  // produced by different tools.
+  // Assumption: the whole section is produced by one tool chain, so the pointer size is
+  // detected once per section and not for every FDE (checking every record would add
+  // overhead). A section that mixes both pointer sizes is not supported.
+
+  // = [RU] ====================================================================
+
+  // FPC 3.2.2 пишет ссылку на CIE в каждой FDE секции .debug_frame размером 8 байт, хотя формат
+  // DWARF 32 бита требует 4 (в trunk уже пишется 4). В данных нет признака, какой размер
+  // использован, поэтому он определяется по первой FDE секции (dcomUnknow): если 32-битный
+  // адрес начала функции, прочитанный сразу после 4-байтной ссылки, не попадает в
+  // исполняемую секцию, значит ссылка занимает 8 байт (dcomInt64). Найденный режим
+  // используется для всех остальных FDE этой же секции.
+  // .eh_frame пишут gcc/as/ld, они следуют стандарту, поэтому там всегда 4 байта и
+  // определять ничего не нужно (dcomInt32).
+  // Режим сбрасывается в начале каждой секции, так как секции могли быть созданы разными
+  // инструментами.
+  // Допущение: вся секция создана одним tool chain, поэтому размер ссылки
+  // определяется один раз на секцию, а не для каждой FDE (проверка каждой записи
+  // дала бы оверхэд). Секция, где перемешаны оба размера ссылок, не
+  // поддерживается.
+
+  // ===========================================================================
+
+  if IsEhFrame then
+    FFdeCieOffsetMode := dcomInt32
+  else
+    FFdeCieOffsetMode := dcomUnknow;
+
+  FProcessStream := Stream;
+  Stream.Position := 0;
+  BeforeLoadCnt := FFdeList.Count;
+
+  while not Stream.EOF do
+  begin
+    EntryStart := Stream.Position;
+    EntryLength := Stream.ReadInt32;
+
+    // A 4 byte unsigned value indicating the length in bytes of the CIE structure,
+    // not including the Length field itself. If Length contains the value 0xffffffff,
+    // then the length is contained in the Extended Length field.
+    // If Length contains the value 0, then this CIE shall be considered
+    // a terminator and processing shall end.
+
+    if EntryLength = 0 then
+    begin
+      if IsEhFrame then
+        Break;
+      Continue;
+    end;
+    if EntryLength = $FFFFFFFF then
+      EntryLength := Stream.ReadInt64;
+
+    IdFieldPosition := Stream.Position;
+    Stream.BeginSubRange(IdFieldPosition, EntryLength);
+    try
+      EntryId := Stream.ReadUInt32;
+      if IsEhFrame then
+      begin
+        if EntryId = 0 then
+          ParseCIE(MakeCieID(IsEhFrame, EntryStart), Stream)
+        else
+          ParseFDE(MakeCieID(IsEhFrame, IdFieldPosition - EntryId), Stream)
+      end
+      else
+      begin
+        if EntryId = $FFFFFFFF then
+          ParseCIE(MakeCieID(IsEhFrame, EntryStart), Stream)
+        else
+          ParseFDE(MakeCieID(IsEhFrame, EntryId), Stream);
+      end;
+    finally
+      Stream.EndSubRange;
+    end;
+  end;
+
+  Result := FFdeList.Count > BeforeLoadCnt;
+  if Result then
+    FFdeList.Sort;
+end;
+
+procedure TExceptionFramesLoader.RaiseInternal(const AMessage: string);
+begin
+  raise Exception.CreateFmt('Internal error. %s at offset %d',
+    [AMessage, FProcessStream.PositionInStream]);
+end;
+
+function TExceptionFramesLoader.ReadEncodedPointer(Encoding: Byte;
+  Stream: TDwarfStream): UInt64;
+var
+  BaseForRelative, FieldAddress, PaddingSize: ULONG_PTR64;
+  RawValue: Int64;
+begin
+
+  // https://github.com/gcc-mirror/gcc/blob/master/libgcc/unwind-pe.h#L186
+
+  if Encoding = DW_EH_PE_omit then Exit(0);
+
+  if Encoding = DW_EH_PE_aligned then
+  begin
+    FieldAddress := FCtx.Image.RawToVa(Stream.PositionInStream);
+    PaddingSize := ((FieldAddress + 7) and not UInt64(7)) - FieldAddress;
+    Stream.Skip(PaddingSize);
+    Exit(Stream.ReadUInt64);
+  end;
+
+  if Encoding and $70 = DW_EH_PE_pcrel then
+    BaseForRelative := FCtx.Image.RawToVa(Stream.PositionInStream)
+  else
+    BaseForRelative := 0;
+
+  case Encoding and $F of
+    DW_EH_PE_absptr,
+    DW_EH_PE_udata8,
+    DW_EH_PE_sdata8: RawValue := Stream.ReadInt64;
+    DW_EH_PE_uleb128: RawValue := Int64(Stream.ReadULEB128);
+    DW_EH_PE_sleb128: RawValue := Stream.ReadLEB128;
+    DW_EH_PE_udata2: RawValue := Stream.ReadWord;
+    DW_EH_PE_sdata2: RawValue := SmallInt(Stream.ReadWord);
+    DW_EH_PE_udata4: RawValue := Stream.ReadUInt32;
+    DW_EH_PE_sdata4: RawValue := Stream.ReadInt32;
+  else
+    RawValue := 0;
+    RaiseInternal(Format('Unsupported Format (%X)', [Encoding and $F]));
+  end;
+
+  Result := UInt64(Int64(BaseForRelative) + RawValue);
+
+  // DW_EH_PE_indirect ignored...
+
 end;
 
 end.

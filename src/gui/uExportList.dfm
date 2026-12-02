@@ -48,6 +48,7 @@ object dlgExportList: TdlgExportList
     TextMargin = 6
     TreeOptions.PaintOptions = [toHideFocusRect, toShowButtons, toShowDropmark, toShowRoot, toShowVertGridLines, toThemeAware, toUseBlendedImages, toUseBlendedSelection, toUseExplorerTheme]
     TreeOptions.SelectionOptions = [toFullRowSelect]
+    OnAfterCellPaint = lvExportsAfterCellPaint
     OnBeforeItemErase = lvExportsBeforeItemErase
     OnDblClick = lvExportsDblClick
     OnGetText = lvExportsGetText
@@ -99,6 +100,10 @@ object dlgExportList: TdlgExportList
       ShortCut = 13
       OnClick = mnuGotoAddressClick
     end
+    object mnuReference: TMenuItem
+      Caption = 'mnuReference'
+      OnClick = mnuReferenceClick
+    end
     object mnuOpenInExplorer: TMenuItem
       Caption = 'Open in Explorer'
       OnClick = mnuOpenInExplorerClick
@@ -117,14 +122,6 @@ object dlgExportList: TdlgExportList
     object mnuCopyLine: TMenuItem
       Caption = 'Copy Line'
       OnClick = mnuCopyLineClick
-    end
-    object mnuSeparator2: TMenuItem
-      Caption = '-'
-    end
-    object mnuNextMatch: TMenuItem
-      Caption = 'Next Match'
-      ShortCut = 114
-      OnClick = mnuNextMatchClick
     end
     object N1: TMenuItem
       Caption = '-'

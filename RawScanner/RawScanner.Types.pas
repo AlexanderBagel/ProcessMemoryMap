@@ -6,7 +6,7 @@
 //  * Purpose   : Common Types for RawScanner Modules
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.2.30
+//  * Version   : 1.2.31
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -112,6 +112,12 @@ type
       2: (Rec: Int64Rec);
   end;
 
+  TSectionData = record
+    Index: Integer;
+    StartRVA, Size: DWORD;
+    Read, Write, Execute: Boolean;
+  end;
+
   TSectionParams = record
     AddressVA: ULONG_PTR64;
     AddressRaw: DWORD;
@@ -128,12 +134,14 @@ type
   public
     function IsObjectFile: Boolean; virtual; abstract;
     function GetIs64Image: Boolean; virtual; abstract;
+    function GetSectionData(RvaAddr: DWORD; var Data: TSectionData): Boolean; virtual; abstract;
     function NumberOfSymbols: Integer; virtual; abstract;
     function SectionAtIndex(AIndex: Integer; out ASection: TSectionParams): Boolean; virtual; abstract;
     function SectionAtName(const AName: string; out ASection: TSectionParams): Boolean; virtual; abstract;
     function PointerToSymbolTable: ULONG_PTR64; virtual; abstract;
     function RawToVa(RawAddr: DWORD): ULONG_PTR64; virtual; abstract;
     function Rebase(Value: ULONG_PTR64): ULONG_PTR64; virtual; abstract;
+    function RestoreBase(Value: ULONG_PTR64): ULONG_PTR64; virtual; abstract;
     function RvaToRaw(RvaAddr: DWORD): DWORD; virtual; abstract;
     function RvaToVa(RvaAddr: DWORD): ULONG_PTR64; virtual; abstract;
     function VaToRaw(VaAddr: ULONG_PTR64): DWORD; virtual; abstract;

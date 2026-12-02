@@ -8,7 +8,7 @@
 //  *           : file images from the disk.
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.2.30
+//  * Version   : 1.2.31
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -241,12 +241,14 @@ type
     destructor Destroy; override;
     function IsObjectFile: Boolean; override;
     function GetIs64Image: Boolean; override;
+    function GetSectionData(RvaAddr: DWORD; var Data: TSectionData): Boolean; override;
     function NumberOfSymbols: Integer; override;
     function SectionAtIndex(AIndex: Integer; out ASection: TSectionParams): Boolean; override;
     function SectionAtName(const AName: string; out ASection: TSectionParams): Boolean; override;
     function PointerToSymbolTable: ULONG_PTR64; override;
     function RawToVa(RawAddr: DWORD): ULONG_PTR64; override;
     function Rebase(Value: ULONG_PTR64): ULONG_PTR64; override;
+    function RestoreBase(Value: ULONG_PTR64): ULONG_PTR64; override;
     function RvaToRaw(RvaAddr: DWORD): DWORD; override;
     function RvaToVa(RvaAddr: DWORD): ULONG_PTR64; override;
     function VaToRaw(VaAddr: ULONG_PTR64): DWORD; override;
@@ -336,6 +338,7 @@ type
     function ExportIndex(const FuncName: string): Integer; overload;
     function ExportIndex(Ordinal: Word): Integer; overload;
     function FixAddrSize(AddrVA: ULONG_PTR64; var ASize: DWORD): Boolean;
+    function Gate: TAbstractImageGate; override;
     function GetImageAtAddr(AddrVA: ULONG_PTR64): TRawPEImage;
     function GetSectionData(RvaAddr: DWORD; var Data: TSectionData): Boolean; override;
     function Image64: Boolean; override;
@@ -538,6 +541,12 @@ begin
   Result := FImage.Image64;
 end;
 
+function TPeImageGate.GetSectionData(RvaAddr: DWORD;
+  var Data: TSectionData): Boolean;
+begin
+  Result := FImage.GetSectionData(RvaAddr, Data);
+end;
+
 function TPeImageGate.GetSectionParams(
   const ASection: TImageSectionHeaderEx): TSectionParams;
 begin
@@ -580,6 +589,14 @@ begin
   ClearReplaced;
   FImage := ANewImage;
   FImageReplaced := True;
+end;
+
+function TPeImageGate.RestoreBase(Value: ULONG_PTR64): ULONG_PTR64;
+begin
+  if FImage.ImageBase <> FImage.NtHeader.OptionalHeader.ImageBase then
+    Result := Value + FImage.NtHeader.OptionalHeader.ImageBase - FImage.ImageBase
+  else
+    Result := Value;
 end;
 
 function TPeImageGate.RvaToRaw(RvaAddr: DWORD): DWORD;
@@ -747,6 +764,11 @@ begin
     if Data.StartRVA + Data.Size < AddrRva + ASize then
       ASize := Data.StartRVA + Data.Size - AddrRva;
   end;
+end;
+
+function TRawPEImage.Gate: TAbstractImageGate;
+begin
+  Result := FImageGate;
 end;
 
 function TRawPEImage.GetGnuDebugLink(Raw: TStream): string;
@@ -2299,7 +2321,8 @@ var
   begin
     Len := 0;
     pStartChar := nil;
-    Inc(pCursor);
+    if not (pCursor^ in [10, 13, 32..126]) then
+      Inc(pCursor);
   end;
 
   procedure StrEnd;

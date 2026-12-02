@@ -6,7 +6,7 @@
 //  * Purpose   : Dialog box for displaying the list of export functions
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -37,7 +37,8 @@ interface
 
 uses
   Winapi.Windows, Winapi.Messages, System.SysUtils, System.Variants,
-  System.Classes, Vcl.Graphics, Vcl.Controls, Vcl.Forms, Vcl.Dialogs,
+  System.Classes, System.StrUtils, Vcl.Graphics, Vcl.Controls, Vcl.Forms,
+  Vcl.Dialogs,
   Vcl.ComCtrls, Vcl.StdCtrls, Vcl.ExtCtrls,
   Generics.Collections, Generics.Defaults, Vcl.Clipbrd, Vcl.Menus,
 
@@ -79,8 +80,6 @@ type
     mnuCopyLine: TMenuItem;
     mnuGotoAddress: TMenuItem;
     mnuSeparator1: TMenuItem;
-    mnuSeparator2: TMenuItem;
-    mnuNextMatch: TMenuItem;
     N1: TMenuItem;
     Filter1: TMenuItem;
     mnuShowEXPORT: TMenuItem;
@@ -97,6 +96,7 @@ type
     mnuOpenInExplorer: TMenuItem;
     mnuShowPdbFunc: TMenuItem;
     mnuShowPdbData: TMenuItem;
+    mnuReference: TMenuItem;
     procedure FormClose(Sender: TObject; var Action: TCloseAction);
     procedure FormCreate(Sender: TObject);
     procedure lvExportsGetText(Sender: TBaseVirtualTree; Node: PVirtualNode;
@@ -111,7 +111,6 @@ type
     procedure FormDestroy(Sender: TObject);
     procedure lvExportsDblClick(Sender: TObject);
     procedure mnuGotoAddressClick(Sender: TObject);
-    procedure mnuNextMatchClick(Sender: TObject);
     procedure lvExportsBeforeItemErase(Sender: TBaseVirtualTree;
       TargetCanvas: TCanvas; Node: PVirtualNode; ItemRect: TRect;
       var ItemColor: TColor; var EraseAction: TItemEraseAction);
@@ -120,12 +119,25 @@ type
     procedure mnuShowDWARFDATAClick(Sender: TObject);
     procedure FormAfterMonitorDpiChanged(Sender: TObject; OldDPI,
       NewDPI: Integer);
+    procedure lvExportsAfterCellPaint(Sender: TBaseVirtualTree;
+      TargetCanvas: TCanvas; Node: PVirtualNode; Column: TColumnIndex;
+      CellRect: TRect);
+    procedure mnuReferenceClick(Sender: TObject);
   private
-    SearchString: string;
-    SearchPosition: Integer;
-    NoFilterdList, List: TList<TExportData>;
-    function Search(const Value: string): Boolean;
+    FSearchString: string;
+    FNoFilterdList, FExportList: TList<TExportData>;
+    FFilter: TList<Integer>;
+    function BuildFilter(const Value: string; Source: TList<Integer>): TList<Integer>;
+    function IsExportMatch(const ExportData: TExportData;
+      const Value, AddressValue: string): Boolean;
+    function GetAddress(out AddrVA: UInt64): Boolean;
+    function MakeAddressSearchValue(const Value: string): string;
+    procedure RebuildFilter;
+    procedure ReloadNodes;
     procedure ShowList;
+    function TryApplyFilter(const Value: string;
+      NarrowCurrentFilter, ReloadAfterApply: Boolean): Boolean;
+    procedure UpdateFilter(NewFilter: TList<Integer>; NeedReloadNodes: Boolean);
   public
     procedure ShowExport;
   end;
@@ -140,12 +152,43 @@ uses
   uProgress,
   uRegionProperties,
   RawScanner.Core,
-  RawScanner.SymbolStorage;
+  RawScanner.SymbolStorage,
+  uSearchEngine,
+  uFindData;
 
 const
   RootCaption = 'Process Memory Map - Exports';
 
 {$R *.dfm}
+
+function TdlgExportList.BuildFilter(const Value: string;
+  Source: TList<Integer>): TList<Integer>;
+var
+  I: Integer;
+  AddressValue: string;
+begin
+  Result := TList<Integer>.Create;
+  if Value = '' then
+  begin
+    Result.Capacity := FExportList.Count;
+    for I := 0 to FExportList.Count - 1 do
+      Result.Add(I);
+    Exit;
+  end;
+  AddressValue := MakeAddressSearchValue(Value);
+  if Source = nil then
+  begin
+    for I := 0 to FExportList.Count - 1 do
+      if IsExportMatch(FExportList.List[I], Value, AddressValue) then
+        Result.Add(I);
+  end
+  else
+  begin
+    for I := 0 to Source.Count - 1 do
+      if IsExportMatch(FExportList.List[Source[I]], Value, AddressValue) then
+        Result.Add(Source[I]);
+  end;
+end;
 
 procedure TdlgExportList.FormAfterMonitorDpiChanged(Sender: TObject; OldDPI,
   NewDPI: Integer);
@@ -161,29 +204,29 @@ end;
 
 procedure TdlgExportList.FormCreate(Sender: TObject);
 begin
-  List := TList<TExportData>.Create;
-  NoFilterdList := TList<TExportData>.Create;
+  FExportList := TList<TExportData>.Create;
+  FFilter := TList<Integer>.Create;
+  FNoFilterdList := TList<TExportData>.Create;
   lvExports.DoubleBuffered := True;
 end;
 
 procedure TdlgExportList.FormDestroy(Sender: TObject);
 begin
-  List.Free;
-  NoFilterdList.Free;
+  FFilter.Free;
+  FExportList.Free;
+  FNoFilterdList.Free;
 end;
 
 procedure TdlgExportList.FormKeyPress(Sender: TObject; var Key: Char);
 var
   TmpString, ClipboardString: string;
+  IsFilterChanged: Boolean;
 begin
   if Key = #8 then
   begin
-    Delete(SearchString, Length(SearchString), 1);
-    SearchPosition := 0;
-    if SearchString = '' then
-      Caption := RootCaption
-    else
-      Search(SearchString);
+    if FSearchString = '' then Exit;
+    Delete(FSearchString, Length(FSearchString), 1);
+    RebuildFilter;
     Exit;
   end;
   if Key = #22 then
@@ -191,31 +234,30 @@ begin
     ClipboardString := AnsiUpperCase(Trim(Clipboard.AsText));
     if ClipboardString = '' then Exit;
     TmpString := '';
+    IsFilterChanged := False;
     while TmpString <> ClipboardString do
     begin
       TmpString := TmpString + ClipboardString[Length(TmpString) + 1];
-      if Search(TmpString) then
-        SearchString := TmpString
-      else
+      if not TryApplyFilter(TmpString, Length(TmpString) > 1, False) then
         Break;
+      IsFilterChanged := True;
     end;
+    if IsFilterChanged then
+      ReloadNodes;
   end;
   if Key = #27 then
   begin
-    if SearchString = '' then
+    if FSearchString = '' then
     begin
       Close;
       Exit;
     end;
-    SearchString := '';
-    Caption := RootCaption;
-    SearchPosition := 0;
+    FSearchString := '';
+    RebuildFilter;
     Exit;
   end;
   if Key <= #32 then Exit;
-  TmpString := SearchString + AnsiUpperCase(Key);
-  if Search(TmpString) then
-    SearchString := TmpString;
+  TryApplyFilter(FSearchString + AnsiUpperCase(Key), True, True);
 end;
 
 procedure TdlgExportList.FormShow(Sender: TObject);
@@ -321,7 +363,7 @@ begin
                 ExportData.AType := SymbolExportType[ExportData.Status];
                 ExportData.FunctionName := S[A];
                 ExportData.SearchFunctionName := AnsiUpperCase(S[A]);
-                NoFilterdList.Add(ExportData);
+                FNoFilterdList.Add(ExportData);
               end;
 
               S.Clear;
@@ -334,7 +376,7 @@ begin
                 ExportData.AType := SymbolExportType[ExportData.Status];
                 ExportData.FunctionName := S[A];
                 ExportData.SearchFunctionName := AnsiUpperCase(S[A]);
-                NoFilterdList.Add(ExportData);
+                FNoFilterdList.Add(ExportData);
               end;
 
               // extracting information from DWARF
@@ -350,7 +392,7 @@ begin
                 ExportData.AType := SymbolExportType[ExportData.Status];
                 ExportData.FunctionName := S[A];
                 ExportData.SearchFunctionName := AnsiUpperCase(S[A]);
-                NoFilterdList.Add(ExportData);
+                FNoFilterdList.Add(ExportData);
               end;
 
               S.Clear;
@@ -363,7 +405,7 @@ begin
                 ExportData.AType := SymbolExportType[ExportData.Status];
                 ExportData.FunctionName := S[A];
                 ExportData.SearchFunctionName := AnsiUpperCase(S[A]);
-                NoFilterdList.Add(ExportData);
+                FNoFilterdList.Add(ExportData);
               end;
 
               // extracting information from a debug MAP file
@@ -379,7 +421,7 @@ begin
                 ExportData.AType := SymbolExportType[ExportData.Status];
                 ExportData.FunctionName := S[A];
                 ExportData.SearchFunctionName := AnsiUpperCase(S[A]);
-                NoFilterdList.Add(ExportData);
+                FNoFilterdList.Add(ExportData);
               end;
 
               S.Clear;
@@ -392,7 +434,7 @@ begin
                 ExportData.AType := SymbolExportType[ExportData.Status];
                 ExportData.FunctionName := S[A];
                 ExportData.SearchFunctionName := AnsiUpperCase(S[A]);
-                NoFilterdList.Add(ExportData);
+                FNoFilterdList.Add(ExportData);
               end;
 
               // extracting exported functions using symbols
@@ -408,7 +450,7 @@ begin
                 ExportData.AType := SymbolExportType[ExportData.Status];
                 ExportData.FunctionName := S[A];
                 ExportData.SearchFunctionName := AnsiUpperCase(ExportData.FunctionName);
-                NoFilterdList.Add(ExportData);
+                FNoFilterdList.Add(ExportData);
               end;
 
               // extracting information from PDB storage
@@ -439,7 +481,7 @@ begin
                   ExportData.AType := SymbolExportType[ExportData.Status];
                   ExportData.FunctionName := Pdb[A].Name;
                   ExportData.SearchFunctionName := AnsiUpperCase(ExportData.FunctionName);
-                  NoFilterdList.Add(ExportData);
+                  FNoFilterdList.Add(ExportData);
                 end;
               end;
             end;
@@ -464,11 +506,81 @@ begin
   end;
 end;
 
+function TdlgExportList.GetAddress(out AddrVA: UInt64): Boolean;
+var
+  E: TVTVirtualNodeEnumerator;
+begin
+  Result := False;
+  E := lvExports.SelectedNodes.GetEnumerator;
+  if not E.MoveNext then Exit;
+  Result := TryStrToUInt64('$' +
+    FExportList[FFilter[E.Current^.Index]].Address, AddrVA) and
+    (AddrVA <> 0);
+end;
+
+function TdlgExportList.IsExportMatch(const ExportData: TExportData;
+  const Value, AddressValue: string): Boolean;
+begin
+  Result := Pos(Value, ExportData.SearchFunctionName) > 0;
+  if Result then Exit;
+  Result := (AddressValue <> '') and (Pos(AddressValue, ExportData.Address) > 0);
+end;
+
+procedure TdlgExportList.lvExportsAfterCellPaint(Sender: TBaseVirtualTree;
+  TargetCanvas: TCanvas; Node: PVirtualNode; Column: TColumnIndex;
+  CellRect: TRect);
+const
+  ColumnAddress = 1;
+  ColumnFunction = 3;
+var
+  CellText, UpperCellText, MatchText, HighlightValue: string;
+  MatchPos, MatchLength: Integer;
+  TextStartX, TextHeight: Integer;
+  HighlightPt: TPoint;
+begin
+  if FSearchString = '' then Exit;
+
+  case Column of
+    ColumnAddress: HighlightValue := MakeAddressSearchValue(FSearchString);
+    ColumnFunction: HighlightValue := FSearchString;
+  else
+    Exit;
+  end;
+  if HighlightValue = '' then Exit;
+
+  CellText := lvExports.Text[Node, Column];
+
+  TextStartX := CellRect.Left +
+    lvExports.GetDisplayRect(Node, Column, True).Left -
+    lvExports.GetDisplayRect(Node, Column, False).Left +
+    lvExports.TextMargin;
+
+  TargetCanvas.Font.Assign(lvExports.Font);
+  TargetCanvas.Font.Color := clWindowText;
+  TargetCanvas.Brush.Style := bsSolid;
+  TargetCanvas.Brush.Color := clYellow;
+
+  TextHeight := TargetCanvas.TextHeight(CellText);
+  MatchLength := Length(HighlightValue);
+  UpperCellText := AnsiUpperCase(CellText);
+  MatchPos := PosEx(HighlightValue, UpperCellText, 1);
+
+  while MatchPos > 0 do
+  begin
+    MatchText := Copy(CellText, MatchPos, MatchLength);
+    HighlightPt.X := TextStartX + TargetCanvas.TextWidth(Copy(CellText, 1, MatchPos - 1));
+    if HighlightPt.X >= CellRect.Right then Break;
+    HighlightPt.Y := CellRect.Top + (CellRect.Height - TextHeight) div 2;
+    TargetCanvas.TextOut(HighlightPt.X, HighlightPt.Y, MatchText);
+    MatchPos := PosEx(HighlightValue, UpperCellText, MatchPos + MatchLength);
+  end;
+end;
+
 procedure TdlgExportList.lvExportsBeforeItemErase(Sender: TBaseVirtualTree;
   TargetCanvas: TCanvas; Node: PVirtualNode; ItemRect: TRect;
   var ItemColor: TColor; var EraseAction: TItemEraseAction);
 begin
-  case List[Node.Index].Status of
+  case FExportList[FFilter[Node.Index]].Status of
     esForvarded: ItemColor := $A3F4FE;
     esRebased: ItemColor := $D2BDF3;
     esNoExecutable, esCoffData, esDebugData: ItemColor := $E4C4CF;
@@ -485,12 +597,9 @@ end;
 
 procedure TdlgExportList.lvExportsDblClick(Sender: TObject);
 var
-  E: TVTVirtualNodeEnumerator;
-  Address: Int64;
+  Address: UInt64;
 begin
-  E := lvExports.SelectedNodes.GetEnumerator;
-  if not E.MoveNext then Exit;
-  TryStrToInt64('$' + List[E.Current^.Index].Address, Address);
+  if not GetAddress(Address) then Exit;
   dlgRegionProps := TdlgRegionProps.Create(Application);
   dlgRegionProps.ShowPropertyAtAddr(Pointer(Address));
 end;
@@ -498,18 +607,22 @@ end;
 procedure TdlgExportList.lvExportsGetText(Sender: TBaseVirtualTree;
   Node: PVirtualNode; Column: TColumnIndex; TextType: TVSTTextType;
   var CellText: string);
+var
+  ExportData: TExportData;
 begin
+  if Integer(Node.Index) >= FFilter.Count then Exit;
+  ExportData := FExportList[FFilter[Node.Index]];
   case Column of
-    0: CellText := List[Node.Index].AType;
-    1: CellText := List[Node.Index].Address;
-    2: CellText := List[Node.Index].Module;
+    0: CellText := ExportData.AType;
+    1: CellText := ExportData.Address;
+    2: CellText := ExportData.Module;
     3:
     begin
-      case List[Node.Index].Status of
+      case ExportData.Status of
         esPdb, esPdbData:
-          CellText := UnDecorateSymbolName2(List[Node.Index].FunctionName);
+          CellText := UnDecorateSymbolName2(ExportData.FunctionName);
       else
-        CellText := List[Node.Index].FunctionName;
+        CellText := ExportData.FunctionName;
       end;
     end;
   end;
@@ -518,7 +631,6 @@ end;
 procedure TdlgExportList.lvExportsHeaderClick(Sender: TVTHeader;
   HitInfo: TVTHeaderHitInfo);
 begin
-  SearchPosition := 0;
   if lvExports.Header.SortColumn = HitInfo.Column then
   begin
     if lvExports.Header.SortDirection = sdAscending then
@@ -532,7 +644,7 @@ begin
     lvExports.Header.SortColumn := HitInfo.Column;
   end;
 
-  List.Sort(TComparer<TExportData>.Construct(
+  FExportList.Sort(TComparer<TExportData>.Construct(
     function (const A, B: TExportData): Integer
     begin
       Result := 0;
@@ -554,6 +666,8 @@ begin
       if lvExports.Header.SortDirection = sdDescending then
         Result := -Result;
     end));
+
+  RebuildFilter;
 end;
 
 procedure TdlgExportList.mnuCopyAddressClick(Sender: TObject);
@@ -562,7 +676,7 @@ var
 begin
   E := lvExports.SelectedNodes.GetEnumerator;
   if not E.MoveNext then Exit;
-  Clipboard.AsText := List[E.Current^.Index].Address;
+  Clipboard.AsText := FExportList[FFilter[E.Current^.Index]].Address;
 end;
 
 procedure TdlgExportList.mnuCopyFunctionNameClick(Sender: TObject);
@@ -571,33 +685,26 @@ var
 begin
   E := lvExports.SelectedNodes.GetEnumerator;
   if not E.MoveNext then Exit;
-  Clipboard.AsText := List[E.Current^.Index].FunctionName;
+  Clipboard.AsText := FExportList[FFilter[E.Current^.Index]].FunctionName;
 end;
 
 procedure TdlgExportList.mnuCopyLineClick(Sender: TObject);
 var
   E: TVTVirtualNodeEnumerator;
+  ExportData: TExportData;
 begin
   E := lvExports.SelectedNodes.GetEnumerator;
   if not E.MoveNext then Exit;
+  ExportData := FExportList[FFilter[E.Current^.Index]];
   Clipboard.AsText :=
-    List[E.Current^.Index].Address + #9 +
-    List[E.Current^.Index].Module + #9 +
-    List[E.Current^.Index].FunctionName;
+    ExportData.Address + #9 +
+    ExportData.Module + #9 +
+    ExportData.FunctionName;
 end;
 
 procedure TdlgExportList.mnuGotoAddressClick(Sender: TObject);
 begin
   lvExportsDblClick(nil);
-end;
-
-procedure TdlgExportList.mnuNextMatchClick(Sender: TObject);
-begin
-  if SearchString <> '' then
-  begin
-    Inc(SearchPosition);
-    Search(SearchString);
-  end;
 end;
 
 procedure TdlgExportList.mnuOpenInExplorerClick(Sender: TObject);
@@ -607,8 +714,18 @@ var
 begin
   E := lvExports.SelectedNodes.GetEnumerator;
   if not E.MoveNext then Exit;
-  Index := RawScannerCore.Modules.GetModule(List[E.Current^.Index].dwAddress, True);
+  Index := RawScannerCore.Modules.GetModule(FExportList[FFilter[E.Current^.Index]].dwAddress, True);
   OpenExplorerAndSelectFile(RawScannerCore.Modules.Items[Index].ImagePath);
+end;
+
+procedure TdlgExportList.mnuReferenceClick(Sender: TObject);
+var
+  Address: UInt64;
+begin
+  if not GetAddress(Address) then Exit;
+  if dlgFindData = nil then
+    dlgFindData := TdlgFindData.Create(Application);
+  dlgFindData.StartSearch(IntToHex(Address, 1), stAddrRef);
 end;
 
 procedure TdlgExportList.mnuShowDWARFDATAClick(Sender: TObject);
@@ -644,60 +761,86 @@ procedure TdlgExportList.pmCopyPopup(Sender: TObject);
 var
   E: TVTVirtualNodeEnumerator;
   Index: TExportStatus;
+  Address: UInt64;
 begin
   for Index := Low(TExportStatus) to High(TExportStatus) do
     CheckMenuItem(Index, Index in Settings.ExportsShowFilter);
   mnuOpenInExplorer.Enabled := False;
   E := lvExports.SelectedNodes.GetEnumerator;
   if not E.MoveNext then Exit;
-  mnuOpenInExplorer.Enabled := List[E.Current^.Index].Status <> esRebased;
+  mnuOpenInExplorer.Enabled :=
+    FExportList[FFilter[E.Current^.Index]].Status <> esRebased;
+  mnuReference.Visible := GetAddress(Address);
+  if mnuReference.Visible then
+    mnuReference.Caption := 'Search Reference to ' + IntToHex(Address, 1);
 end;
 
-function TdlgExportList.Search(const Value: string): Boolean;
+function TdlgExportList.MakeAddressSearchValue(const Value: string): string;
 var
-  I: Integer;
-  E: TVTVirtualNodeEnumerator;
-  AddrStr: string;
+  AddressText: string;
   Address: Int64;
 begin
-  Result := False;
+  Result := '';
+  if Value = '' then Exit;
   if Value[1] = '$' then
-    AddrStr := Value
+    AddressText := Value
   else
-    AddrStr := '$' + Value;
-  if TryStrToInt64(AddrStr, Address) then
-    AddrStr := IntToHex(Address, 1)
+    AddressText := '$' + Value;
+  if TryStrToInt64(AddressText, Address) then
+    Result := IntToHex(Address, 1);
+end;
+
+procedure TdlgExportList.RebuildFilter;
+begin
+  UpdateFilter(BuildFilter(FSearchString, nil), True);
+end;
+
+procedure TdlgExportList.ReloadNodes;
+begin
+  if FSearchString = '' then
+    Caption := RootCaption
   else
-    AddrStr := '';
-  for I := SearchPosition to List.Count - 1 do
+    Caption := RootCaption + ' [' + FSearchString + ']';
+  if lvExports.RootNodeCount = Cardinal(FFilter.Count) then
   begin
-    Result := Pos(Value, List[I].SearchFunctionName) > 0;
-    if not Result then
-      Result := Pos(AddrStr, List[I].Address) > 0;
-    if Result then
-    begin
-      SearchPosition := I;
-      Caption := RootCaption + ' [' + Value + ']';
-      Result := True;
-      Break;
-    end;
-  end;
-  if not Result then
-  begin
-    if SearchPosition > 0 then
-    begin
-      SearchPosition := 0;
-      Result := Search(Value);
-    end;
+    lvExports.Invalidate;
     Exit;
   end;
-  E := lvExports.Nodes.GetEnumerator;
-  repeat
-    if not E.MoveNext then Break;
-  until Integer(E.Current^.Index) = SearchPosition;
-  if E.Current = nil then Exit;  
-  lvExports.Selected[E.Current] := True;
-  lvExports.ScrollIntoView(E.Current, True);
+  lvExports.BeginUpdate;
+  try
+    lvExports.Clear;
+    lvExports.RootNodeCount := FFilter.Count;
+  finally
+    lvExports.EndUpdate;
+  end;
+end;
+
+function TdlgExportList.TryApplyFilter(const Value: string;
+  NarrowCurrentFilter, ReloadAfterApply: Boolean): Boolean;
+var
+  NewFilter: TList<Integer>;
+begin
+  if NarrowCurrentFilter then
+    NewFilter := BuildFilter(Value, FFilter)
+  else
+    NewFilter := BuildFilter(Value, nil);
+  Result := NewFilter.Count > 0;
+  if not Result then
+  begin
+    NewFilter.Free;
+    Exit;
+  end;
+  FSearchString := Value;
+  UpdateFilter(NewFilter, ReloadAfterApply);
+end;
+
+procedure TdlgExportList.UpdateFilter(NewFilter: TList<Integer>;
+  NeedReloadNodes: Boolean);
+begin
+  FFilter.Free;
+  FFilter := NewFilter;
+  if NeedReloadNodes then
+    ReloadNodes;
 end;
 
 procedure TdlgExportList.ShowExport;
@@ -710,11 +853,10 @@ var
   HitInfo: TVTHeaderHitInfo;
   ExportData: TExportData;
 begin
-  List.Clear;
-  for ExportData in NoFilterdList do
+  FExportList.Clear;
+  for ExportData in FNoFilterdList do
     if ExportData.Status in Settings.ExportsShowFilter then
-      List.Add(ExportData);
-  lvExports.RootNodeCount := List.Count;
+      FExportList.Add(ExportData);
   lvExports.Header.SortDirection := sdAscending;
   lvExports.Header.SortColumn := 0;
   HitInfo.Column := 1;

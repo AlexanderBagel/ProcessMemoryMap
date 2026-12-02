@@ -6,7 +6,7 @@
 //  * Purpose   : A base class that collects information about the process's
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.4.41
+//  * Version   : 1.4.42
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -52,8 +52,8 @@ uses
   MemoryMap.DebugMapData;
 
 const
-  MemoryMapVersionInt = $01040029;
-  MemoryMapVersionStr = '1.4 (revision 41)';
+  MemoryMapVersionInt = $0104002A;
+  MemoryMapVersionStr = '1.4 (revision 42)';
 
 type
   TFilters = (
@@ -231,6 +231,7 @@ type
     /// Если таковой не найден, она создает его.
     /// </remarks>
     function GetRegionIndex(Address: Pointer): Integer; overload;
+    function IsAddressInsideKnownRegion(Address: Pointer): Boolean;
 
     /// <summary>
     /// This function creates a new object to store data about the region
@@ -781,7 +782,6 @@ begin
 
   DoProgress('Open process: ' + IntToStr(PID), 0);
 
-  Result := False;
   FRegions.Clear;
   FModules.Clear;
   FDebugMapData.Clear;
@@ -856,9 +856,24 @@ begin
     SortAllContainsBlocks;
     CalcTotal;
     UpdateRegionFilters;
+    Result := True;
   finally
     CloseHandle(FProcess);
   end;
+end;
+
+function TMemoryMap.IsAddressInsideKnownRegion(Address: Pointer): Boolean;
+var
+  Index: Integer;
+  RegionBase: ULONG_PTR;
+begin
+  Result := False;
+  if FRegions.Count = 0 then Exit;
+  Index := 0;
+  GetRegionIndex(Address, Index);
+  RegionBase := ULONG_PTR(FRegions[Index].MBI.BaseAddress);
+  Result := (ULONG_PTR(Address) >= RegionBase) and
+    (ULONG_PTR(Address) - RegionBase < FRegions[Index].MBI.RegionSize);
 end;
 
 procedure TMemoryMap.LoadFromFile(const FileName: string);
@@ -1073,6 +1088,7 @@ function TMemoryMap.SplitRegionAtAddr(Address: Pointer;
 var
   OriginalRegion, NextRegion, NewRegion: TFriendlyRegionData;
   MBI: TMemoryBasicInformation;
+  GapToNextRegion: NativeUInt;
 begin
   NewRegion := NewRegionData;
   try
@@ -1100,8 +1116,10 @@ begin
     if Index < FRegions.Count - 1 then
     begin
       NextRegion := GetFriendlyRegion(Index + 1);
-      MBI.RegionSize := NativeUInt(NextRegion.MBI.BaseAddress) -
+      GapToNextRegion := NativeUInt(NextRegion.MBI.BaseAddress) -
         NativeUInt(MBI.BaseAddress);
+      if MBI.RegionSize >= GapToNextRegion then
+        MBI.RegionSize := GapToNextRegion;
     end;
 
     NewRegion.SetMBI(MBI);
@@ -1134,8 +1152,10 @@ procedure TMemoryMap.AddHeapsData;
 var
   Heap: THeap;
 begin
-  Heap := THeap.Create(FPID, FProcess, FProgress);
+  Heap := THeap.Create(FPID, FProcess);
   try
+    if Assigned(FProgress) then
+      Heap.OnProgress := FProgress;
     AddHeapsData(Heap);
   finally
     Heap.Free;
@@ -1165,6 +1185,12 @@ begin
       DoProgress(Format('Loading heap data... (%d%%)',
         [CurrentPercent]), CurrentPercent);
     end;
+
+    // A block outside of all known regions cannot be placed on the map
+    // [ru] Блок вне всех известных регионов нельзя разместить на карте
+
+    if not IsAddressInsideKnownRegion(Pointer(HeapData.Entry.Address)) then
+      Continue;
 
     // If detail mode is enabled, add all elements of the heap
     // [ru] если включена детализация, то добавляем все элементы кучи
@@ -1294,7 +1320,7 @@ procedure TMemoryMap.AddPEBData;
     RegionData := GetRegionAtAddr(Address);
     if (RegionData.MBI.BaseAddress = Address) and
       (RegionData.RegionType = rtDefault) then
-      RegionData.SetPEBData(SystemData)
+      RegionData.SetSystemData(SystemData)
     else
     begin
       ContainItem.ItemType := itSystem;
@@ -1470,6 +1496,7 @@ procedure TMemoryMap.AddThreadsData(Value: TThreads);
 var
   RegionData, ImageRegion: TFriendlyRegionData;
   ThreadData: TThreadData;
+  SystemData: TSystemData;
   ContainItem: TContainItem;
   ThreadStackEntry: TThreadStackEntry;
   Index: Integer;
@@ -1508,6 +1535,24 @@ begin
     if not CheckAddr(ThreadData.Address) then Continue;
 
     RegionData := GetRegionAtAddr(ThreadData.Address);
+
+    if ThreadData.Flag = tiDesktopHeap then
+    begin
+      SystemData.Address := ThreadData.Address;
+      SystemData.Description := ShortString(ThreadInfoStr[tiDesktopHeap]);
+      if RegionData.MBI.BaseAddress = SystemData.Address then
+      begin
+        RegionData.SetSystemData(SystemData);
+        RegionData.SetRegionType(rtSystem);
+      end
+      else
+      begin
+        ContainItem.ItemType := itSystem;
+        ContainItem.System := SystemData;
+        RegionData.Contains.Add(ContainItem);
+      end;
+      Continue;
+    end;
 
     if ThreadData.Flag = tiThreadProc then
     begin
@@ -1553,7 +1598,6 @@ begin
         TFriendlyRegionData(RegionData.Parent).SetThreadIDAndWow(
           ThreadData.ThreadID, ThreadData.Wow64);
     end;
-
 
   end;
 

@@ -2,11 +2,11 @@
 //
 //  ****************************************************************************
 //  * Project   : Process Memory Map
-//  * Unit Name : uFindData.pas
+//  * Unit Name : uSearchResult.pas
 //  * Purpose   : Dialog with search results
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -39,6 +39,7 @@ uses
   Winapi.Windows, Winapi.Messages, System.SysUtils, System.Variants,
   System.Classes, Vcl.Graphics, Vcl.Controls, Vcl.Forms, Vcl.Dialogs,
   Vcl.ComCtrls, Vcl.Menus, Generics.Collections, Generics.Defaults,
+  System.Actions, Vcl.ActnList,
 
   VirtualTrees,
   VirtualTrees.BaseTree,
@@ -47,25 +48,46 @@ uses
   MemoryMap.Core,
   MemoryMap.RegionData,
 
-  uBaseForm, System.Actions, Vcl.ActnList;
+  RawScanner.SymbolStorage,
+
+  uBaseForm,
+  uSearchEngine,
+  uDumpDisplayUtils;
+
+const
+  stSearchTypeHintCaptions: array [TSearchType] of string = (
+    'Ansi', 'Wide', 'HexBuf',
+    'Hex8', 'Hex16', 'Hex32', 'Hex64',
+    'Int8', 'Int16', 'Int32', 'Int64',
+    'UInt8', 'UInt16', 'UInt32', 'UInt64',
+    'Single', 'Double', 'Address', 'String', 'Mask');
 
 type
-  TSearchItem = record
+  TMatchRow = record
     AddrVA: ULONG_PTR;
     RegionFilter: TFilters;
     RegionType: TRegionType;
     Contain: TContainItemType;
     MBI: TMemoryBasicInformation;
     Details, Section, DebugHint: string;
+    Invalid: Boolean;
   end;
-  TSearchResultList = class(TList<TSearchItem>);
+  TMatchRows = class(TList<TMatchRow>);
 
   TSearchView = class(TVirtualStringTree)
-  private
-    FList: TSearchResultList;
+  strict private
+    FIndex: Integer;
+    FRows: TMatchRows;
+    FSession: TSearchSession;
+    FSessionPosition: Integer;
   protected
+    function DoMouseWheel(Shift: TShiftState; WheelDelta: Integer;
+      MousePos: TPoint): Boolean; override;
     procedure SaveToFile(const FilePath: string);
-    property List: TSearchResultList read FList;
+    property PageIndex: Integer read FIndex write FIndex;
+    property Rows: TMatchRows read FRows;
+    property Session: TSearchSession read FSession write FSession;
+    property SessionPosition: Integer read FSessionPosition write FSessionPosition;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -109,6 +131,17 @@ type
     acSaveToFile: TAction;
     SaveToFile1: TMenuItem;
     SaveDialog: TSaveDialog;
+    acNextPart: TAction;
+    acPreviousPart: TAction;
+    Next1: TMenuItem;
+    N5: TMenuItem;
+    acKeepChanges: TAction;
+    mnuKeepChangedInNewTab: TMenuItem;
+    N6: TMenuItem;
+    acKeepUnchanged: TAction;
+    acUpdatePrevious: TAction;
+    mnuKeepUnchangedInNewTab: TMenuItem;
+    mnuMarkChangedInThisTab: TMenuItem;
     procedure FormClose(Sender: TObject; var Action: TCloseAction);
     procedure acOpenUpdate(Sender: TObject);
     procedure acOpenExecute(Sender: TObject);
@@ -128,9 +161,24 @@ type
     procedure PageControlChange(Sender: TObject);
     procedure FormAfterMonitorDpiChanged(Sender: TObject; OldDPI,
       NewDPI: Integer);
+    procedure acCloseUpdate(Sender: TObject);
+    procedure acNextPartExecute(Sender: TObject);
+    procedure acPreviousPartExecute(Sender: TObject);
+    procedure acPreviousPartUpdate(Sender: TObject);
+    procedure acNextPartUpdate(Sender: TObject);
+    procedure FormDestroy(Sender: TObject);
+    procedure acKeepChangesExecute(Sender: TObject);
+    procedure acKeepChangesUpdate(Sender: TObject);
+    procedure acKeepUnchangedExecute(Sender: TObject);
+    procedure acUpdatePreviousExecute(Sender: TObject);
+    procedure PageControlDrawTab(Control: TCustomTabControl; TabIndex: Integer;
+      const Rect: TRect; Active: Boolean);
   protected
+    function AddSearchView(const ACaption: string): TSearchView;
+    function CanClosePage: Boolean;
     function GetSelectedIndex: Integer;
     function GetActiveView: TSearchView;
+    procedure FillSearchView(AView: TSearchView; ASession: TSearchSession);
     procedure OnBeforeItemErase(Sender: TBaseVirtualTree;
       TargetCanvas: TCanvas; Node: PVirtualNode; ItemRect: TRect;
       var ItemColor: TColor; var EraseAction: TItemEraseAction);
@@ -139,10 +187,12 @@ type
       Column: TColumnIndex; TextType: TVSTTextType; var CellText: string);
     procedure OnHeaderClick(Sender: TVTHeader;
       HitInfo: TVTHeaderHitInfo);
+    procedure RetrySearch(Mode: TSessionMode);
+    procedure UpdateSearchSession(ASession: TSearchSession);
     procedure UpdateStatus;
   public
-    function AddNewSearchList(const ACaption: string): TSearchView;
-    procedure UpdateSearchList(AView: TSearchView; const Value: TSearchItem);
+    function GetSearchView(ASession: TSearchSession): TSearchView;
+    procedure FillSearchSession(ASession: TSearchSession);
   end;
 
 var
@@ -156,7 +206,8 @@ uses
   uDisplayUtils,
   uSettings,
   uUtils,
-  uRegionProperties;
+  uRegionProperties,
+  uFindData;
 
 const
   FilterString: array [TFilters] of string = (
@@ -179,18 +230,47 @@ const
 constructor TSearchView.Create(AOwner: TComponent);
 begin
   inherited;
-  FList := TSearchResultList.Create;
+  FRows := TMatchRows.Create;
 end;
 
 destructor TSearchView.Destroy;
+var
+  Idx: Integer;
 begin
-  FList.Free;
+  if not Application.Terminated then
+  begin
+    Idx := Session.Index;
+    if Idx >= 0 then
+      SearchSnapshots.Delete(Idx);
+    if dlgFindData <> nil then
+      dlgFindData.UpdateSearchScope;
+  end;
+  FRows.Free;
   inherited;
+end;
+
+function TSearchView.DoMouseWheel(Shift: TShiftState; WheelDelta: Integer;
+  MousePos: TPoint): Boolean;
+begin
+  Result := ssCtrl in Shift;
+  if not Result then Exit;
+  if WheelDelta < 0 then
+  begin
+    dlgSearchResult.acNextPart.Update;
+    if dlgSearchResult.acNextPart.Enabled then
+      dlgSearchResult.acNextPart.Execute;
+  end;
+  if WheelDelta > 0 then
+  begin
+    dlgSearchResult.acPreviousPart.Update;
+    if dlgSearchResult.acPreviousPart.Enabled then
+      dlgSearchResult.acPreviousPart.Execute;
+  end;
 end;
 
 procedure TSearchView.SaveToFile(const FilePath: string);
 var
-  I: TSearchItem;
+  I: TMatchRow;
   S: TStringList;
   FormatTemplate: string;
 begin
@@ -200,7 +280,7 @@ begin
       FormatTemplate := '%.16X'#9'%s'#9'%s'#9'%s'#9'%s'#9'%s'
     else
       FormatTemplate := '%.8X'#9'%s'#9'%s'#9'%s'#9'%s'#9'%s';
-    for I in FList do
+    for I in FRows do
     begin
       S.Add(Format(FormatTemplate, [
         I.AddrVA, ExtractRegionTypeString(I.MBI), FilterString[I.RegionFilter],
@@ -224,7 +304,7 @@ end;
 
 procedure TdlgSearchResult.acCloseAllButThisUpdate(Sender: TObject);
 begin
-  TAction(Sender).Enabled := PageControl.PageCount > 1;
+  TAction(Sender).Enabled := CanClosePage and (PageControl.PageCount > 1);
 end;
 
 procedure TdlgSearchResult.acCloseAllExecute(Sender: TObject);
@@ -250,7 +330,7 @@ end;
 
 procedure TdlgSearchResult.acCloseLeftUpdate(Sender: TObject);
 begin
-  TAction(Sender).Enabled := PageControl.ActivePageIndex > 0;
+  TAction(Sender).Enabled := CanClosePage and (PageControl.ActivePageIndex > 0);
 end;
 
 procedure TdlgSearchResult.acCloseRightExecute(Sender: TObject);
@@ -265,7 +345,13 @@ end;
 
 procedure TdlgSearchResult.acCloseRightUpdate(Sender: TObject);
 begin
-  TAction(Sender).Enabled := PageControl.ActivePageIndex < PageControl.PageCount - 1;
+  TAction(Sender).Enabled := CanClosePage and
+    (PageControl.ActivePageIndex < PageControl.PageCount - 1);
+end;
+
+procedure TdlgSearchResult.acCloseUpdate(Sender: TObject);
+begin
+  TAction(Sender).Enabled := CanClosePage;
 end;
 
 procedure TdlgSearchResult.acCopyAddrExecute(Sender: TObject);
@@ -274,7 +360,7 @@ var
 begin
   Idx := GetSelectedIndex;
   if Idx < 0 then Exit;
-  Clipboard.AsText := IntToHex(GetActiveView.List.List[Idx].AddrVA);
+  Clipboard.AsText := IntToHex(GetActiveView.Rows.List[Idx].AddrVA);
 end;
 
 procedure TdlgSearchResult.acCopyLineExecute(Sender: TObject);
@@ -283,13 +369,42 @@ var
 begin
   Idx := GetSelectedIndex;
   if Idx < 0 then Exit;
-  with GetActiveView.List.List[Idx] do
+  with GetActiveView.Rows.List[Idx] do
     Clipboard.AsText :=
       IntToHex(AddrVA) + #9 +
       ExtractRegionTypeString(MBI) + #9 +
       FilterString[RegionFilter] + #9 +
       ExtractAccessString(MBI.Protect) + #9 +
       Details + DebugHint + #9 + Section;
+end;
+
+procedure TdlgSearchResult.acKeepChangesExecute(Sender: TObject);
+begin
+  RetrySearch(smKeepChanged);
+end;
+
+procedure TdlgSearchResult.acKeepChangesUpdate(Sender: TObject);
+begin
+  acKeepChanges.Enabled := GetActiveView.Session.Mode <> smKeepChanged;
+end;
+
+procedure TdlgSearchResult.acKeepUnchangedExecute(Sender: TObject);
+begin
+  RetrySearch(smKeepUnchanged);
+end;
+
+procedure TdlgSearchResult.acNextPartExecute(Sender: TObject);
+begin
+  GetActiveView.SessionPosition := GetActiveView.SessionPosition +
+    Settings.SearchLimit;
+  FillSearchView(GetActiveView, GetActiveView.Session);
+end;
+
+procedure TdlgSearchResult.acNextPartUpdate(Sender: TObject);
+begin
+  acNextPart.Enabled :=
+    GetActiveView.Session.Count -
+    GetActiveView.SessionPosition > Settings.SearchLimit;
 end;
 
 procedure TdlgSearchResult.acOpenExecute(Sender: TObject);
@@ -299,7 +414,7 @@ end;
 
 procedure TdlgSearchResult.acOpenInExplorerExecute(Sender: TObject);
 begin
-  OpenExplorerAndSelectFile(GetActiveView.List[GetSelectedIndex].Details);
+  OpenExplorerAndSelectFile(GetActiveView.Rows[GetSelectedIndex].Details);
 end;
 
 procedure TdlgSearchResult.acOpenInExplorerUpdate(Sender: TObject);
@@ -310,7 +425,7 @@ begin
   Idx := GetSelectedIndex;
   if Idx >= 0 then
   begin
-    APath := GetActiveView.List[Idx].Details;
+    APath := GetActiveView.Rows[Idx].Details;
     TAction(Sender).Enabled := FileExists(APath);
   end
   else
@@ -322,14 +437,30 @@ begin
   TAction(Sender).Enabled := GetSelectedIndex >= 0;
 end;
 
+procedure TdlgSearchResult.acPreviousPartExecute(Sender: TObject);
+begin
+  GetActiveView.SessionPosition :=
+    Max(0, GetActiveView.SessionPosition - Settings.SearchLimit);
+  FillSearchView(GetActiveView, GetActiveView.Session);
+end;
+
+procedure TdlgSearchResult.acPreviousPartUpdate(Sender: TObject);
+begin
+  acPreviousPart.Enabled := GetActiveView.SessionPosition > 0;
+end;
+
 procedure TdlgSearchResult.acSaveToFileExecute(Sender: TObject);
 begin
   if SaveDialog.Execute then
     GetActiveView.SaveToFile(SaveDialog.FileName);
 end;
 
-function TdlgSearchResult.AddNewSearchList(
-  const ACaption: string): TSearchView;
+procedure TdlgSearchResult.acUpdatePreviousExecute(Sender: TObject);
+begin
+  RetrySearch(smUpdatePrevious);
+end;
+
+function TdlgSearchResult.AddSearchView(const ACaption: string): TSearchView;
 
   procedure AddColumn(const AText: string; AWidth: Integer);
   var
@@ -385,6 +516,90 @@ begin
   PageControl.ActivePage := APage;
 end;
 
+function TdlgSearchResult.CanClosePage: Boolean;
+begin
+  Result := not SearchSnapshots.Locked;
+end;
+
+procedure TdlgSearchResult.FillSearchSession(ASession: TSearchSession);
+var
+  View: TSearchView;
+  Pfx: string;
+begin
+  if ASession.Mode = smUpdatePrevious then
+  begin
+    UpdateSearchSession(ASession);
+    Exit;
+  end;
+  View := GetSearchView(ASession);
+  if View = nil then
+  begin
+    case ASession.Mode of
+      smSubSearch: Pfx := 'SubSearch -> ';
+      smKeepUnchanged: Pfx := 'Unchanged -> ';
+      smKeepChanged: Pfx := 'Changed -> ';
+    else
+      Pfx := '';
+    end;
+    View := AddSearchView(Format('%s%s: "%s" (%.0n)', [
+      Pfx, stSearchTypeHintCaptions[ASession.SearchType],
+      ASession.SearchPattern,
+      ASession.Count * 1.0], TFormatSettings.Create('en-US')));
+    View.PageIndex := PageControl.PageCount - 1;
+  end;
+  FillSearchView(View, ASession);
+end;
+
+procedure TdlgSearchResult.FillSearchView(AView: TSearchView;
+  ASession: TSearchSession);
+var
+  MatchItem: TMatchItem;
+  MatchRow: TMatchRow;
+  I: Integer;
+  AddrInfo: TAddrInfo;
+begin
+  AView.BeginUpdate;
+  try
+    AView.Rows.Clear;
+    MatchRow := Default(TMatchRow);
+    AView.Session := ASession;
+    for I := AView.SessionPosition to Min(AView.SessionPosition +
+      Settings.SearchLimit, ASession.Count) - 1 do
+    begin
+      MatchItem := ASession[I];
+      MatchRow.AddrVA := MatchItem.AddrVA;
+      MatchRow.MBI := ASession.PageList[MatchItem.MbiIndex].MBI;
+      if CollectAddrInfo(Pointer(MatchRow.AddrVA), AddrInfo) then
+      begin
+        MatchRow.RegionFilter := AddrInfo.RegionFilter;
+        MatchRow.RegionType := AddrInfo.RegionType;
+        MatchRow.Details := AddrInfo.Area;
+        if MatchRow.Details = '' then
+          MatchRow.Details := AddrInfo.MappedFilePath;
+        if AddrInfo.DirectoryName = '' then
+          MatchRow.Section := AddrInfo.SectionName
+        else
+          MatchRow.Section := Format('%s (%s)', [AddrInfo.SectionName, AddrInfo.DirectoryName]);
+        if AddrInfo.FuncName <> '' then
+        begin
+          if AddrInfo.FuncOffset = 0 then
+            MatchRow.DebugHint := Format(' (%s)', [AddrInfo.FuncName])
+          else
+            MatchRow.DebugHint := Format(' (%s+0x%X)', [AddrInfo.FuncName, AddrInfo.FuncOffset]);
+        end;
+      end;
+      AView.Rows.Add(MatchRow);
+    end;
+    AView.RootNodeCount := AView.Rows.Count;
+  finally
+    AView.EndUpdate;
+  end;
+  AView.Header.Height := MulDiv(18, FCurrentPPI, USER_DEFAULT_SCREEN_DPI);
+  PageControl.ActivePageIndex := AView.PageIndex;
+  Show;
+  UpdateStatus;
+end;
+
 procedure TdlgSearchResult.FormAfterMonitorDpiChanged(Sender: TObject; OldDPI,
   NewDPI: Integer);
 var
@@ -397,17 +612,35 @@ end;
 procedure TdlgSearchResult.FormClose(Sender: TObject; var Action: TCloseAction);
 begin
   if PageControl.PageCount = 0 then
-  begin
-    Action := TCloseAction.caFree;
-    dlgSearchResult := nil;
-  end
+    Action := TCloseAction.caFree
   else
     Action := TCloseAction.caHide;
+end;
+
+procedure TdlgSearchResult.FormDestroy(Sender: TObject);
+begin
+  inherited;
+  dlgSearchResult := nil;
 end;
 
 function TdlgSearchResult.GetActiveView: TSearchView;
 begin
   Result := PageControl.ActivePage.Controls[0] as TSearchView;
+end;
+
+function TdlgSearchResult.GetSearchView(ASession: TSearchSession): TSearchView;
+var
+  I: Integer;
+  View: TSearchView;
+begin
+  for I := 0 to PageControl.PageCount - 1 do
+  begin
+    View := PageControl.Pages[I].Controls[0] as TSearchView;
+    View.PageIndex := I;
+    if View.Session = ASession then
+      Exit(View);
+  end;
+  Result := nil;
 end;
 
 function TdlgSearchResult.GetSelectedIndex: Integer;
@@ -424,7 +657,12 @@ procedure TdlgSearchResult.OnBeforeItemErase(Sender: TBaseVirtualTree;
   var ItemColor: TColor; var EraseAction: TItemEraseAction);
 begin
   if not Settings.ShowColors then Exit;
-  case TSearchView(Sender).List.List[Node.Index].RegionFilter of
+  if TSearchView(Sender).Rows.List[Node.Index].Invalid then
+  begin
+    ItemColor := $666EFF;
+    Exit;
+  end;
+  case TSearchView(Sender).Rows.List[Node.Index].RegionFilter of
     fiImage: ItemColor := Settings.ImageColor;
     fiPrivate: ItemColor := Settings.PrivateColor;
     fiShareable: ItemColor := Settings.SharedColor;
@@ -445,7 +683,7 @@ begin
   if Idx < 0 then Exit;
   dlgRegionProps := TdlgRegionProps.Create(Application);
   dlgRegionProps.ShowPropertyAtAddr(
-    Pointer(TSearchView(Sender).List.List[Idx].AddrVA));
+    Pointer(TSearchView(Sender).Rows.List[Idx].AddrVA));
 end;
 
 procedure TdlgSearchResult.OnGetText(Sender: TBaseVirtualTree;
@@ -454,17 +692,17 @@ procedure TdlgSearchResult.OnGetText(Sender: TBaseVirtualTree;
 begin
   case Column of
     0: CellText :=
-      IntToHex(TSearchView(Sender).List.List[Node.Index].AddrVA,
+      IntToHex(TSearchView(Sender).Rows.List[Node.Index].AddrVA,
         IfThen(MemoryMapCore.Process64, 8, 4));
-    1: CellText := ExtractRegionTypeString(TSearchView(Sender).List.List[Node.Index].MBI);
-    2: CellText := FilterString[TSearchView(Sender).List.List[Node.Index].RegionFilter];
-    3: CellText := ExtractAccessString(TSearchView(Sender).List.List[Node.Index].MBI.Protect);
+    1: CellText := ExtractRegionTypeString(TSearchView(Sender).Rows.List[Node.Index].MBI);
+    2: CellText := FilterString[TSearchView(Sender).Rows.List[Node.Index].RegionFilter];
+    3: CellText := ExtractAccessString(TSearchView(Sender).Rows.List[Node.Index].MBI.Protect);
     4:
     begin
-      with TSearchView(Sender).List.List[Node.Index] do
+      with TSearchView(Sender).Rows.List[Node.Index] do
         CellText := Format('%s%s', [Details, DebugHint]);
     end;
-    5: CellText := TSearchView(Sender).List.List[Node.Index].Section;
+    5: CellText := TSearchView(Sender).Rows.List[Node.Index].Section;
   end;
 end;
 
@@ -474,8 +712,8 @@ var
   Header: TVTHeader;
 begin
   Header := TVTHeader(Sender);
-  TSearchView(Header.Treeview).List.Sort(TComparer<TSearchItem>.Construct(
-    function (const A, B: TSearchItem): Integer
+  TSearchView(Header.Treeview).Rows.Sort(TComparer<TMatchRow>.Construct(
+    function (const A, B: TMatchRow): Integer
     begin
       Result := 0;
       case Header.SortColumn of
@@ -489,36 +727,15 @@ begin
             else
               Result := -1;
         end;
-        1:
-        begin
-          if A.MBI.State > B.MBI.State then
-            Result := 1
-          else
-            if A.MBI.State < B.MBI.State then
-              Result := -1
-            else
-            begin
-              if A.MBI.Type_9 > B.MBI.Type_9 then
-                Result := 1
-              else
-                if A.MBI.Type_9 < B.MBI.Type_9 then
-                  Result := -1
-                else
-                  Result := 0;
-            end;
-        end;
-        2:
-        begin
-          if A.MBI.Protect > B.MBI.Protect then
-            Result := 1
-          else
-            if A.MBI.Protect = B.MBI.Protect then
-              Result := 0
-            else
-              Result := -1;
-        end;
-        3: Result := AnsiCompareStr(A.Details, B.Details);
-        4: Result := AnsiCompareStr(A.Section, B.Section);
+        1: Result := AnsiCompareStr(ExtractRegionTypeString(A.MBI),
+          ExtractRegionTypeString(B.MBI));
+        2: Result := AnsiCompareStr(FilterString[A.RegionFilter],
+          FilterString[B.RegionFilter]);
+        3: Result := AnsiCompareStr(ExtractAccessString(A.MBI.Protect),
+          ExtractAccessString(B.MBI.Protect));
+        4: Result := AnsiCompareStr(Format('%s%s', [A.Details, A.DebugHint]),
+          Format('%s%s', [B.Details, B.DebugHint]));
+        5: Result := AnsiCompareStr(A.Section, B.Section);
       end;
       if Header.SortDirection = sdDescending then
         Result := -Result;
@@ -530,19 +747,85 @@ begin
   UpdateStatus;
 end;
 
-procedure TdlgSearchResult.UpdateSearchList(AView: TSearchView;
-  const Value: TSearchItem);
+procedure TdlgSearchResult.PageControlDrawTab(Control: TCustomTabControl;
+  TabIndex: Integer; const Rect: TRect; Active: Boolean);
+var
+  TabCanvas: TCanvas;
+  TextArea, LineArea: TRect;
+  TabCaption: string;
 begin
-  AView.List.Add(Value);
-  AView.RootNodeCount := AView.List.Count;
-  AView.Header.Height := MulDiv(18, FCurrentPPI, USER_DEFAULT_SCREEN_DPI);
-  UpdateStatus;
+  TabCanvas := Control.Canvas;
+
+  if Active then
+    TabCanvas.Brush.Color := clWindow
+  else
+    TabCanvas.Brush.Color := clBtnFace;
+  TabCanvas.FillRect(Rect);
+
+  TabCanvas.Font.Assign(PageControl.Font);
+  TabCanvas.Font.Color := clWindowText;
+  TabCanvas.Brush.Style := bsClear;
+  TextArea := Rect;
+  TabCaption := PageControl.Pages[TabIndex].Caption;
+  TabCanvas.TextRect(TextArea, TabCaption,
+    [tfCenter, tfVerticalCenter, tfSingleLine]);
+
+  if Active then
+  begin
+    LineArea := Rect;
+    LineArea.Bottom := LineArea.Top +
+      IfThen(FCurrentPPI = USER_DEFAULT_SCREEN_DPI, 1, 0) +
+      MulDiv(3, FCurrentPPI, USER_DEFAULT_SCREEN_DPI);
+    TabCanvas.Brush.Style := bsSolid;
+    TabCanvas.Brush.Color := $C06700;
+    TabCanvas.FillRect(LineArea);
+  end;
+end;
+
+procedure TdlgSearchResult.RetrySearch(Mode: TSessionMode);
+begin
+  if dlgFindData = nil then
+    dlgFindData := TdlgFindData.Create(Application);
+  dlgFindData.SearchChangesInSession(GetActiveView.Session, Mode);
+end;
+
+procedure TdlgSearchResult.UpdateSearchSession(ASession: TSearchSession);
+var
+  View: TSearchView;
+  ValidDict: TDictionary<ULONG_PTR, Boolean>;
+  I: Integer;
+begin
+  View := GetSearchView(ASession.ParentSession);
+  if View = nil then
+  begin
+    SearchSnapshots.Delete(ASession.Index);
+    Exit;
+  end;
+  ValidDict := TDictionary<ULONG_PTR, Boolean>.Create;
+  try
+    for I := 0 to ASession.Count - 1 do
+      ValidDict.Add(ASession[I].AddrVA, True);
+    for I := 0 to View.Rows.Count - 1 do
+      View.Rows.List[I].Invalid := not ValidDict.ContainsKey(View.Rows.List[I].AddrVA);
+    View.Invalidate;
+    SearchSnapshots.Delete(ASession.Index);
+  finally
+    ValidDict.Free;
+  end;
 end;
 
 procedure TdlgSearchResult.UpdateStatus;
 begin
   StatusBar.Height := MulDiv(19, FCurrentPPI, USER_DEFAULT_SCREEN_DPI);
-  StatusBar.Panels[0].Text := ' Found: ' + IntToStr(GetActiveView.RootNodeCount);
+  StatusBar.Panels[0].Text := ' Found: ' + IntToStr(GetActiveView.Session.Count);
+  if GetActiveView.Session.Count <= Settings.SearchLimit then
+    StatusBar.Panels[1].Text := ''
+  else
+    StatusBar.Panels[1].Text := Format('Diapasone: %d..%d', [
+      GetActiveView.SessionPosition,
+      GetActiveView.SessionPosition + Integer(GetActiveView.RootNodeCount) - 1]);
+  if Visible then
+    ActiveControl := GetActiveView;
 end;
 
 end.

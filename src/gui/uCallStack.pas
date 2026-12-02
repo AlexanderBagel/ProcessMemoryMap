@@ -7,7 +7,7 @@
 //  *           : into units, functions and lines
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -376,7 +376,7 @@ procedure TdlgCallStack.DoConvert(Image64: Boolean);
       Result := AFuncName;
   end;
 
-  function GetDwarf(PEImage: TRawPEImage; AddrVa: ULONG_PTR;
+  function GetSymbol(PEImage: TRawPEImage; AddrVa: ULONG_PTR;
     var AUnitName: string; var ALineNumber: Integer): string;
   var
     I, Count: Integer;
@@ -462,9 +462,16 @@ procedure TdlgCallStack.DoConvert(Image64: Boolean);
       Exit;
     end;
 
+    if ditPdb in PEImage.DebugData then
+    begin
+      FuncName := GetSymbol(PEImage, AddrVA, FunctionUnitName, ALineNumber);
+      Result := True;
+      Exit;
+    end;
+
     if ditDwarfDie in PEImage.DebugData then
     begin
-      FuncName := GetDwarf(PEImage, AddrVA, FunctionUnitName, ALineNumber);
+      FuncName := GetSymbol(PEImage, AddrVA, FunctionUnitName, ALineNumber);
       Result := True;
     end;
 

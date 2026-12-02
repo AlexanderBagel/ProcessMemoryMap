@@ -390,7 +390,7 @@ begin
 
   if Position > 0 then
   begin
-    CR.Right := CR.Left + Trunc(CR.Width * (Position / (Max - Min))) + 1;
+    CR.Right := CR.Left + Trunc(CR.Width * (FPosition / (FMax - FMin))) + 1;
     if CR.Right > 0 then
       DrawRounded(CR, ProgressColor, True);
   end;

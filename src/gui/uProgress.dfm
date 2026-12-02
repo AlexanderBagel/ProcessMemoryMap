@@ -31,18 +31,19 @@ object dlgProgress: TdlgProgress
     Margins.Bottom = 5
     Align = alClient
     TabOrder = 0
-    object lblProgress: TLabel
+    object lblProgress: TStaticText
       Left = 24
       Top = 24
-      Width = 650
-      Height = 20
+      Width = 85
+      Height = 25
       Margins.Left = 5
       Margins.Top = 5
       Margins.Right = 5
       Margins.Bottom = 5
-      AutoSize = False
       Caption = 'lblProgress'
-      EllipsisPosition = epPathEllipsis
+      DoubleBuffered = True
+      ParentDoubleBuffered = False
+      TabOrder = 0
     end
   end
 end

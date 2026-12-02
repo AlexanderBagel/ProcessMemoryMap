@@ -6,7 +6,7 @@
 //  * Purpose   : The class collects data about process threads
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.4.41
+//  * Version   : 1.4.42
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -45,12 +45,12 @@ uses
 
 type
   TThreadInfo = (tiNoData, tiExceptionList, tiStackBase,
-    tiStackLimit, tiTEB, tiThreadProc, tiOleTlsData);
+    tiStackLimit, tiTEB, tiThreadProc, tiOleTlsData, tiDesktopHeap);
 
 const
   ThreadInfoStr: array [TThreadInfo] of string = ('UnknownThreadData',
     'Thread Exception List', 'Thread Stack Base', 'Thread Stack Limit',
-    'TEB', 'ThreadProc', 'OleTlsData');
+    'TEB', 'ThreadProc', 'OleTlsData', 'Desktop Heap');
 
 type
   TThreadData = record
@@ -497,7 +497,9 @@ var
   ER: EXCEPTION_REGISTRATION;
   lpNumberOfBytesRead: NativeUInt;
   SEHEntry: TSEHEntry;
+  ACount: Integer;
 begin
+  ACount := 0;
   while ReadProcessMemory(hProcess, InitialAddr, @ER,
     SizeOf(EXCEPTION_REGISTRATION), lpNumberOfBytesRead) do
   begin
@@ -517,6 +519,8 @@ begin
     SEHEntries.Add(SEHEntry);
     InitialAddr := SEHEntry.Previous;
     if DWORD(InitialAddr) = $FFFFFFFF then Break;
+    Inc(ACount);
+    if ACount > 512 then Break;
   end;
 end;
 
@@ -533,11 +537,13 @@ var
   TBI: TThreadBasicInformation;
   TIB: NT_TIB;
   lpNumberOfBytesRead: NativeUInt;
-  ThreadStartAddress, pOleTlsData: Pointer;
+  ThreadStartAddress, pOleTlsData, pDesktopHeap: Pointer;
   Wow64: Boolean;
   {$IFDEF WIN64}
   WOW64_NT_TIB: TWOW64_NT_TIB;
   {$ENDIF}
+  MBI: TMemoryBasicInformation;
+  dwLength: NativeUInt;
 begin
   Clear;
   {$IFDEF WIN64}
@@ -602,6 +608,28 @@ begin
             Pointer(PByte(TBI.TebBaseAddress) + $1758), @pOleTlsData, 8,
             lpNumberOfBytesRead) and Assigned(pOleTlsData) then
             Add(hProcess, tiOleTlsData, pOleTlsData, ThreadEntry.th32ThreadID, False);
+
+          // The address of the DESKTOPINFO structure (CLIENTINFO.pDeskInfo)
+          // is stored in TEB.Win32ClientInfo at a fixed offset of $820
+          // ($800 + $20). It points inside the desktop heap, a read-only
+          // section shared between all GUI processes of the desktop.
+          // The field is filled only for GUI threads, otherwise it is zero.
+
+          // [ru] Адрес структуры DESKTOPINFO (поле CLIENTINFO.pDeskInfo)
+          // находится в TEB.Win32ClientInfo по фиксированному офсету $820
+          // ($800 + $20). Он указывает внутрь кучи рабочего стола: секции
+          // только для чтения, общей для всех GUI-процессов рабочего стола.
+          // Поле заполнено только у оконных потоков, у остальных там ноль.
+
+          if ReadProcessMemory(hProcess,
+            Pointer(PByte(TBI.TebBaseAddress) + $820), @pDesktopHeap, 8,
+            lpNumberOfBytesRead) and Assigned(pDesktopHeap) then
+          begin
+            dwLength := SizeOf(TMemoryBasicInformation);
+            if (VirtualQueryEx(hProcess, pDesktopHeap, MBI, dwLength) = dwLength) and
+              (MBI.Type_9 = MEM_MAPPED) then
+              Add(hProcess, tiDesktopHeap, MBI.AllocationBase, ThreadEntry.th32ThreadID, False);
+          end;
         end;
 
         // Get the thread's call stack
@@ -647,6 +675,34 @@ begin
           Pointer(PByte(TIB.Self) + $F80), @pOleTlsData, 4,
           lpNumberOfBytesRead) and Assigned(pOleTlsData) then
           Add(hProcess, tiOleTlsData, pOleTlsData, ThreadEntry.th32ThreadID, True);
+
+          // The address of the DESKTOPINFO structure (CLIENTINFO.pDeskInfo)
+          // is stored in TEB.Win32ClientInfo at a fixed offset of $6E4
+          // ($6CC + $18). It points inside the desktop heap, a read-only
+          // section shared between all GUI processes of the desktop,
+          // so the heap start is taken from AllocationBase of that address.
+          // The field is filled only for GUI threads, otherwise it is zero.
+          // Under WOW64 the 32-bit TEB holds zero here, the actual value
+          // is stored in the 64-bit TEB at offset $820.
+
+          // [ru] Адрес структуры DESKTOPINFO (поле CLIENTINFO.pDeskInfo)
+          // находится в TEB.Win32ClientInfo по фиксированному офсету $6E4
+          // ($6CC + $18). Он указывает внутрь кучи рабочего стола: секции
+          // только для чтения, общей для всех GUI-процессов рабочего стола,
+          // поэтому начало кучи берется из AllocationBase этого адреса.
+          // Поле заполнено только у оконных потоков, у остальных там ноль.
+          // Под WOW64 в 32-битном TEB здесь ноль, реальное значение
+          // лежит в 64-битном TEB по офсету $820.
+
+        if ReadProcessMemory(hProcess,
+          Pointer(PByte(TBI.TebBaseAddress) + $6E4), @pDesktopHeap, 4,
+          lpNumberOfBytesRead) and Assigned(pDesktopHeap) then
+        begin
+          dwLength := SizeOf(TMemoryBasicInformation);
+          if (VirtualQueryEx(hProcess, pDesktopHeap, MBI, dwLength) = dwLength) and
+            (MBI.Type_9 = MEM_MAPPED) then
+            Add(hProcess, tiDesktopHeap, MBI.AllocationBase, ThreadEntry.th32ThreadID, False);
+        end;
 
         // Get the Wow64 thread call stack
         // [ru] Получаем стэк вызовов Wow64 нити

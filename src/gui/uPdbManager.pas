@@ -6,7 +6,7 @@
 //  * Purpose   : PDB Symbol Store Manager
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -44,7 +44,8 @@ uses
 
   RawScanner.Core,
   RawScanner.Pdb,
-  RawScanner.Wow64;
+  RawScanner.Wow64,
+  RawScanner.Utils;
 
 type
   TPdbActualState = (pasUnknown, pasActual, pasOldest, pasBroken, pasProcess, pasAny);
@@ -132,7 +133,7 @@ type
     FCurrentState: TPdbActualState;
     FFiles: TPdbFileList;
     FRemotePdb: TList<TPdb>;
-    FQueue: TSymQueue;
+    FDownloadPool: TSymPool;
     FBatchQueryMode, FClosePending: Boolean;
     FComparer: IEqualityComparer<TPdbKey>;
     FDict: TDictionary<TPdbKey, Integer>;
@@ -276,11 +277,11 @@ end;
 
 procedure TdlgPdbManager.CreateQueue(JobsCount: Integer);
 begin
-  FQueue := TSymQueue.Create(RawScannerCore.PdbStorage, Min(JobsCount, 8));
-  FQueue.OnBatchDone := SymQueueBatchDone;
-  FQueue.OnJobDone := SymQueueJobDone;
-  FQueue.OnProgress := SymQueueJobProgress;
-  FQueue.OnStopped := SymQueueStopped;
+  FDownloadPool := TSymPool.Create(RawScannerCore.PdbStorage, Min(JobsCount, 8));
+  FDownloadPool.OnBatchDone := SymQueueBatchDone;
+  FDownloadPool.OnJobDone := SymQueueJobDone;
+  FDownloadPool.OnProgress := SymQueueJobProgress;
+  FDownloadPool.OnStopped := SymQueueStopped;
   FBatchQueryMode := True;
 end;
 
@@ -321,14 +322,14 @@ end;
 
 procedure TdlgPdbManager.DestroyQueue;
 begin
-  if Assigned(FQueue) then
+  if Assigned(FDownloadPool) then
   begin
-    FQueue.OnJobDone := nil;
-    FQueue.OnBatchDone := nil;
-    FQueue.OnProgress := nil;
+    FDownloadPool.OnJobDone := nil;
+    FDownloadPool.OnBatchDone := nil;
+    FDownloadPool.OnProgress := nil;
     UpdateStatusBarState('SYMSRV: Waiting for symbol server tasks to finish...');
     StatusBar.Repaint;
-    FQueue.Stop;
+    FDownloadPool.Stop;
   end;
 end;
 
@@ -410,7 +411,7 @@ begin
     CreateQueue(List.Count);
     UpdateStatusBarState('SYMSRV: Download...');
     for Pdb in List do
-      FQueue.DownloadPdb(Pdb);
+      FDownloadPool.DownloadPdb(Pdb);
   finally
     List.Free;
   end;
@@ -435,7 +436,7 @@ begin
     CreateQueue(List.Count);
     UpdateStatusBarState('SYMSRV: Download...');
     for Idx in List do
-      FQueue.DownloadPdb(RawScannerCore.PdbStorage.QueryPDB(FFiles.List[Idx].Key));
+      FDownloadPool.DownloadPdb(RawScannerCore.PdbStorage.QueryPDB(FFiles.List[Idx].Key));
   finally
     List.Free;
   end;
@@ -465,13 +466,13 @@ end;
 procedure TdlgPdbManager.mnuPauseClick(Sender: TObject);
 begin
   FPausedState := FSymSrvState;
-  FQueue.Pause;
+  FDownloadPool.Pause;
   UpdateStatusBarState('SYMSRV: Pause');
 end;
 
 procedure TdlgPdbManager.mnuResumeClick(Sender: TObject);
 begin
-  FQueue.Resume;
+  FDownloadPool.Resume;
   UpdateStatusBarState(FPausedState);
 end;
 
@@ -543,10 +544,10 @@ begin
     CanClose := False;
     Exit;
   end;
-  if FQueue <> nil then
+  if FDownloadPool <> nil then
   begin
     CanClose := False;
-    FQueue.Pause;
+    FDownloadPool.Pause;
     try
       if MessageBox(Handle, PChar('Symbol server operation in progress.' + sLineBreak +
         'Stop it and close the window?'), PChar(Application.Title),
@@ -557,7 +558,7 @@ begin
       end;
     finally
       if not FClosePending then
-        FQueue.Resume;
+        FDownloadPool.Resume;
     end;
   end;
 end;
@@ -602,7 +603,7 @@ end;
 
 function TdlgPdbManager.GetPdbAtNode(ANode: PVirtualNode): TPdbFile;
 begin
-  if FOnInit or (ANode.Index >= FFilters[FCurrentState].Count) then
+  if FOnInit or (Integer(ANode.Index) >= FFilters[FCurrentState].Count) then
     Result := Default(TPdbFile)
   else
     Result := FFiles[FFilters[FCurrentState][ANode.Index]];
@@ -788,11 +789,11 @@ begin
   mnuFlagBroken.Visible := FFilters[pasBroken].Count > 0;
   mnuDeleteSel.Visible := (FCurrentState <> pasProcess) and CheckIsSelectedReadyForDelete;
   mnuDeleteAll.Visible := (FCurrentState in [pasOldest, pasBroken]) and CheckIsReadyForDeletePresent;
-  mnuDownloadAll.Visible := (FCurrentState = pasProcess) and (FQueue = nil) and CheckIsReadyForDownloadPresent;
+  mnuDownloadAll.Visible := (FCurrentState = pasProcess) and (FDownloadPool = nil) and CheckIsReadyForDownloadPresent;
   mnuDownloadSel.Visible := mnuDownloadAll.Visible and CheckIsSelectedReadyForDownload;
-  mnuPause.Visible := Assigned(FQueue) and (FQueue.ContinueState = scsRun);
-  mnuResume.Visible := Assigned(FQueue) and (FQueue.ContinueState = scsPause);
-  mnuStop.Visible := Assigned(FQueue);
+  mnuPause.Visible := Assigned(FDownloadPool) and (FDownloadPool.ContinueState = jcsRun);
+  mnuResume.Visible := Assigned(FDownloadPool) and (FDownloadPool.ContinueState = jcsPause);
+  mnuStop.Visible := Assigned(FDownloadPool);
   mnuLock.Visible := (Idx >= 0) and not FFiles.List[Idx].Locked;
   mnuUnlock.Visible := (Idx >= 0) and FFiles.List[Idx].Locked;
   mnuOpenPDB.Visible := (Idx >= 0) and FileExists(FFiles.List[Idx].PdbPath);
@@ -825,7 +826,7 @@ begin
     if List.Count = 0 then Exit;
     CreateQueue(List.Count);
     for Pdb in FRemotePdb do
-      FQueue.QueryPdb(Pdb);
+      FDownloadPool.QueryPdb(Pdb);
   finally
     List.Free;
   end;
@@ -1026,7 +1027,7 @@ begin
     UpdateStatusBarState(Format('SYMSRV: %d file(s) loaded', [Cnt]));
     ReInit;
   end;
-  FQueue.Stop;
+  FDownloadPool.Stop;
 end;
 
 procedure TdlgPdbManager.SymQueueJobDone(Sender: TObject; const Job: TSymJob;
@@ -1064,16 +1065,24 @@ begin
   FBatchQueryMode := False;
   if FDict.TryGetValue(Pdb.Key, Idx) then
   begin
-    FFiles.List[Idx].State := psLoading;
     FFiles.List[Idx].Size := TotalBytes;
-    FFiles.List[Idx].Downloaded := BytesReceived;
+    if State = spsCancelled then
+    begin
+      FFiles.List[Idx].State := psAvailableForLoading;
+      FFiles.List[Idx].Downloaded := 0;
+    end
+    else
+    begin
+      FFiles.List[Idx].State := psLoading;
+      FFiles.List[Idx].Downloaded := BytesReceived;
+    end;
     InvalidateNode(Pdb.Key);
   end;
 end;
 
 procedure TdlgPdbManager.SymQueueStopped(Sender: TObject);
 begin
-  FreeAndNil(FQueue);
+  FreeAndNil(FDownloadPool);
   if FClosePending then
     Release
   else
@@ -1228,7 +1237,7 @@ begin
     begin
       if FCurrentState = pasProcess then
       begin
-        if (PdbFile.State = psNotFoundLocally) and Assigned(FQueue) then
+        if (PdbFile.State = psNotFoundLocally) and Assigned(FDownloadPool) then
           CellText := 'Query...'
         else
           CellText := PdbStateStr[PdbFile.State];

@@ -7,7 +7,7 @@
 //  *           : all known RawScanner structures
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.2.30
+//  * Version   : 1.2.31
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -282,7 +282,41 @@ end;
 
 constructor TRawScannerSymbolStorage.Create;
 begin
-  FItems := TList<TSymbolData>.Create;
+  FItems := TList<TSymbolData>.Create(TComparer<TSymbolData>.Construct(
+    function (const L, R: TSymbolData): Integer
+
+      function GetSymbolWeight(const ASymbol: TSymbolData): Integer;
+      begin
+        case ASymbol.DataType of
+          sdtDwarfUnit: Result := 0;
+          sdtDwarfData: Result := 1;
+          sdtCoffData: Result := 2;
+          sdtPdbFunc, sdtPdbStub: Result := 4;
+          sdtDwarfProc: Result := 5;
+          sdtCoffFunction: Result := 6;
+          sdtDwarfLine, sdtDwarfEndProc: Result := 7;
+        else
+          Result := 3;
+        end;
+      end;
+
+    begin
+      if L.AddrVA = R.AddrVA then
+      begin
+        if GetSymbolWeight(L) = GetSymbolWeight(R) then
+          Result := 0
+        else
+          if GetSymbolWeight(L) < GetSymbolWeight(R) then
+            Result := -1
+          else
+            Result := 1;
+      end
+      else
+        if L.AddrVA < R.AddrVA then
+          Result := -1
+        else
+          Result := 1;
+    end));
   FAddrList := TList<TSymbolData>.Create;
   FItemIndex := TDictionary<ULONG_PTR64, Integer>.Create;
 end;
@@ -411,6 +445,7 @@ const
       sdtCoffFunction, sdtDwarfProc, sdtDebugMapFunction, sdtPdbFunc, sdtPdbStub];
 var
   I, Index: Integer;
+  ItemsIndex: NativeInt;
   MinLimit: ULONG_PTR64;
   Item: TSymbolData;
 begin
@@ -427,8 +462,14 @@ begin
       Exit;
   end;
   if AType <> stExport then Exit;
+
+  Item.AddrVA := AddrVA;
+  Item.DataType := sdtCoffFunction;
+  // Quick upper bound lock
+  FItems.BinarySearch(Item, ItemsIndex);
+
   MinLimit := (AddrVA - $1000) and not $FFF;
-  for I := FItems.Count - 1 downto 0 do
+  for I := ItemsIndex downto 0 do
   begin
     Item := FItems.List[I];
     if (Item.AddrVA >= MinLimit) and (Item.AddrVA <= AddrVA) and
@@ -499,44 +540,11 @@ begin
 end;
 
 procedure TRawScannerSymbolStorage.PrepareForWork;
+var
+  I: Integer;
 begin
 
-  FItems.Sort(TComparer<TSymbolData>.Construct(
-    function (const L, R: TSymbolData): Integer
-
-      function GetSymbolWeight(const ASymbol: TSymbolData): Integer;
-      begin
-        case ASymbol.DataType of
-          sdtDwarfUnit: Result := 0;
-          sdtDwarfData: Result := 1;
-          sdtCoffData: Result := 2;
-          sdtPdbFunc, sdtPdbStub: Result := 4;
-          sdtDwarfProc: Result := 5;
-          sdtCoffFunction: Result := 6;
-          sdtDwarfLine, sdtDwarfEndProc: Result := 7;
-        else
-          Result := 3;
-        end;
-      end;
-
-    begin
-      if L.AddrVA = R.AddrVA then
-      begin
-        if GetSymbolWeight(L) = GetSymbolWeight(R) then
-          Result := 0
-        else
-          if GetSymbolWeight(L) < GetSymbolWeight(R) then
-            Result := -1
-          else
-            Result := 1;
-      end
-      else
-        if L.AddrVA < R.AddrVA then
-          Result := -1
-        else
-          Result := 1;
-    end));
-
+  FItems.Sort;
   FItemIndex.Clear;
 
   // right now all data is sorted by address
@@ -551,7 +559,7 @@ begin
   // поэтому будем запоминать самое первое вхождение
   // а дальше работать через энумератор
 
-  for var I := 0 to FItems.Count - 1 do
+  for I := 0 to FItems.Count - 1 do
     FItemIndex.TryAdd(FItems.List[I].AddrVA, I);
 
   FActive := FItemIndex.Count > 0;

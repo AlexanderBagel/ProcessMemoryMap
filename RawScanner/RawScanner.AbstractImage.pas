@@ -6,7 +6,7 @@
 //  * Purpose   : Base class for a file image that RawScanner can work with.
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.2.30
+//  * Version   : 1.2.31
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -48,12 +48,6 @@ uses
   RawScanner.CoffDwarf;
 
 type
-  TSectionData = record
-    Index: Integer;
-    StartRVA, Size: DWORD;
-    Read, Write, Execute: Boolean;
-  end;
-
   TImageLoadType = (iltSectionOnly, iltWithoutDebug, iltDebugOnly, iltFull);
 
   TImageType = (itUnknown,
@@ -84,6 +78,7 @@ type
     function DebugLinkPath: string; virtual; abstract;
     function DwarfDebugInfo: TDwarfDebugInfo; virtual; abstract;
     property Elapsed: Int64 read FElapsed;
+    function Gate: TAbstractImageGate; virtual; abstract;
     function GetSectionData(RvaAddr: DWORD; var Data: TSectionData): Boolean; virtual; abstract;
     function Image64: Boolean; virtual; abstract;
     function ImageBase: ULONG_PTR64; virtual; abstract;

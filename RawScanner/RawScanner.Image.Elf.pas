@@ -7,7 +7,7 @@
 //  *           : the process, computed based on file images from disk
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.2.30
+//  * Version   : 1.2.31
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -77,6 +77,8 @@ type
 
   TRawElfImage = class;
 
+  { TElfImageGate }
+
   TElfImageGate = class(TAbstractImageGate)
   private
     FImage: TRawElfImage;
@@ -90,12 +92,14 @@ type
     destructor Destroy; override;
     function IsObjectFile: Boolean; override;
     function GetIs64Image: Boolean; override;
+    function GetSectionData(RvaAddr: DWORD; var Data: TSectionData): Boolean; override;
     function NumberOfSymbols: Integer; override;
     function SectionAtIndex(AIndex: Integer; out ASection: TSectionParams): Boolean; override;
     function SectionAtName(const AName: string; out ASection: TSectionParams): Boolean; override;
     function PointerToSymbolTable: ULONG_PTR64; override;
     function RawToVa(RawAddr: DWORD): ULONG_PTR64; override;
     function Rebase(Value: ULONG_PTR64): ULONG_PTR64; override;
+    function RestoreBase(Value: ULONG_PTR64): ULONG_PTR64; override;
     function RvaToRaw(RvaAddr: DWORD): DWORD; override;
     function RvaToVa(RvaAddr: DWORD): ULONG_PTR64; override;
     function VaToRaw(VaAddr: ULONG_PTR64): DWORD; override;
@@ -167,6 +171,7 @@ type
     function DebugData: TDebugInfoTypes; override;
     function DebugLinkPath: string; override;
     function DwarfDebugInfo: TDwarfDebugInfo; override;
+    function Gate: TAbstractImageGate; override;
     function GetSectionData(RvaAddr: DWORD; var Data: TSectionData): Boolean; override;
     function Image64: Boolean; override;
     function ImageBase: ULONG_PTR64; override;
@@ -209,7 +214,7 @@ uses
 {$ENDIF}
 
 const
-  PtrSize: array [Boolean] of Integer = (4, 8);
+  PtrSize: array [Boolean] of UInt32 = (4, 8);
 
 procedure Error(const Description: string);
 begin
@@ -253,6 +258,12 @@ begin
   Result := FImage.Image64;
 end;
 
+function TElfImageGate.GetSectionData(RvaAddr: DWORD;
+  var Data: TSectionData): Boolean;
+begin
+  Result := FImage.GetSectionData(RvaAddr, Data);
+end;
+
 function TElfImageGate.GetSectionParams(
   const ASection: TElfSectionHeader): TSectionParams;
 begin
@@ -289,6 +300,14 @@ function TElfImageGate.Rebase(Value: ULONG_PTR64): ULONG_PTR64;
 begin
   if FImage.ImageBase <> FImage.ImageBaseInHeaders then
     Result := Value - FImage.ImageBaseInHeaders + FImage.ImageBase
+  else
+    Result := Value;
+end;
+
+function TElfImageGate.RestoreBase(Value: ULONG_PTR64): ULONG_PTR64;
+begin
+  if FImage.ImageBase <> FImage.ImageBaseInHeaders then
+    Result := Value + FImage.ImageBaseInHeaders - FImage.ImageBase
   else
     Result := Value;
 end;
@@ -353,7 +372,7 @@ begin
   Result := False;
   if FBucketCount = 0 then Exit;
   Symbol.Hash := CalculateElfHash(AnsiString(Symbol.DisplayName));
-  Index := FBuckets[Int32(Symbol.Hash) mod FBucketCount];
+  Index := FBuckets[Symbol.Hash mod UInt32(FBucketCount)];
   while Index <> STN_UNDEF do
   begin
     if Index = Idx then
@@ -402,7 +421,7 @@ var
   BloomIdx: UInt32;
   BitMask: UInt64;
   HashIdx: Integer;
-  WordSizeBits: Integer;
+  WordSizeBits: UInt32;
 begin
   Result:= False;
   if (FHeader.nbuckets = 0) or (FHeader.maskwords = 0) then Exit;
@@ -425,8 +444,8 @@ begin
 
   WordSizeBits := PtrSize[FOwner.Image64] shl 3;
   BloomIdx := (Symbol.Hash div UInt32(WordSizeBits)) mod FHeader.maskwords;
-  BitMask := (UInt64(1) shl (Int32(Symbol.Hash) mod WordSizeBits)) or
-    (UInt64(1) shl ((Int32(Symbol.Hash) shr FHeader.shift2) mod WordSizeBits));
+  BitMask := (UInt64(1) shl (Symbol.Hash mod WordSizeBits)) or
+    (UInt64(1) shl ((Symbol.Hash shr FHeader.shift2) mod WordSizeBits));
 
   if (FBloomFilter[BloomIdx] and BitMask) <> BitMask then
   begin
@@ -535,6 +554,11 @@ end;
 function TRawElfImage.DwarfDebugInfo: TDwarfDebugInfo;
 begin
   Result := FDwarfDebugInfo;
+end;
+
+function TRawElfImage.Gate: TAbstractImageGate;
+begin
+  Result := FImageGate;
 end;
 
 function TRawElfImage.GetGnuDebugLink(Raw: TStream): string;
@@ -886,6 +910,7 @@ function TRawElfImage.LoadProgramHeaders(Raw: TStream): Boolean;
 var
   ACount, Index: UInt32;
   Hdr32: Elf32_Phdr;
+  ImageBaseLoaded: Boolean;
 begin
   if Image64 then
     Result := FHeader.e_phentsize = SizeOf(Elf64_Phdr)
@@ -907,6 +932,7 @@ begin
   SetLength(FProgramHeaders, ACount);
   Index := 0;
   FLoadedImageBase := 0;
+  ImageBaseLoaded := False;
   while Index < ACount do
   begin
     if Image64 then
@@ -923,9 +949,11 @@ begin
       FProgramHeaders[Index].p_memsz := Hdr32.p_memsz;
       FProgramHeaders[Index].p_align := Hdr32.p_align;
     end;
-    if FProgramHeaders[Index].p_type = PT_LOAD then
-      if FLoadedImageBase = 0 then
-        FLoadedImageBase := FProgramHeaders[Index].p_vaddr;
+    if (FProgramHeaders[Index].p_type = PT_LOAD) and (FProgramHeaders[Index].p_offset = 0) and not ImageBaseLoaded then
+    begin
+      FLoadedImageBase := FProgramHeaders[Index].p_vaddr;
+      ImageBaseLoaded := True;
+    end;
 
     Inc(Index);
   end;
@@ -1276,7 +1304,7 @@ begin
   // ELF files do not work with RVA addressing.
   // [ru] ELF файлы не работают в RVA адресации
 
-  Result := VaAddr;
+  Result := DWORD(VaAddr);
 end;
 
 end.

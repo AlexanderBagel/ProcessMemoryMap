@@ -3,7 +3,6 @@ inherited dlgCallStack: TdlgCallStack
   ClientHeight = 548
   ClientWidth = 1065
   Visible = True
-  StyleElements = [seFont, seClient, seBorder]
   OnAfterMonitorDpiChanged = FormAfterMonitorDpiChanged
   OnClose = FormClose
   OnCreate = FormCreate
@@ -86,7 +85,7 @@ inherited dlgCallStack: TdlgCallStack
       item
         Position = 0
         Text = 'Threads'
-        Width = 229
+        Width = 233
       end>
   end
   object memRaw: TMemo

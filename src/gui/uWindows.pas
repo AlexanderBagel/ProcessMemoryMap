@@ -6,7 +6,7 @@
 //  * Purpose   : Form for displaying process windows
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -593,7 +593,7 @@ var
   ShellCode: array [0..166] of Byte;
   pShellCode, pMMFNameBuff: PByte;
   BytesWriten: SIZE_T;
-  dwThreadId, dwExitCode: DWORD;
+  dwThreadId, dwExitCode, dwWaitResult: DWORD;
 begin
   hMapFile := OpenFileMapping(FILE_MAP_READ, False, PChar(X86_CalculatedFuncAddrVA));
   if hMapFile = 0 then Exit(GetLastError);
@@ -619,6 +619,7 @@ begin
   finally
     CloseHandle(hMapFile);
   end;
+  dwWaitResult := WAIT_OBJECT_0;
   hProc := OpenProcess(PROCESS_CREATE_THREAD or PROCESS_VM_OPERATION or
     PROCESS_VM_WRITE, False, PID);
   if hProc = 0 then Exit(GetLastError);
@@ -659,15 +660,22 @@ begin
           Length(X86_ShellCode), BytesWriten) then Exit(GetLastError);
         hThread := CreateRemoteThread(hProc, nil, 0, pShellCode, nil, 0, dwThreadId);
         if hThread = 0 then Exit(GetLastError);
-        Result := ERROR_ACCESS_DENIED;
-        if WaitForSingleObject(hThread, 1000) = WAIT_OBJECT_0 then
-          if GetExitCodeThread(hThread, dwExitCode) then
-            Result := LRESULT(dwExitCode);
+        try
+          Result := ERROR_ACCESS_DENIED;
+          dwWaitResult := WaitForSingleObject(hThread, 1000);
+          if dwWaitResult = WAIT_OBJECT_0 then
+            if GetExitCodeThread(hThread, dwExitCode) then
+              Result := LRESULT(dwExitCode);
+        finally
+          CloseHandle(hThread);
+        end;
       finally
-        VirtualFreeEx(hProc, pMMFNameBuff, Length(PMM_GetRemoteWndInfo) shl 1, MEM_RELEASE);
+        if dwWaitResult = WAIT_OBJECT_0 then
+          VirtualFreeEx(hProc, pMMFNameBuff, Length(PMM_GetRemoteWndInfo) shl 1, MEM_RELEASE);
       end;
     finally
-      VirtualFreeEx(hProc, pShellCode, Length(X86_ShellCode), MEM_RELEASE);
+      if dwWaitResult = WAIT_OBJECT_0 then
+        VirtualFreeEx(hProc, pShellCode, Length(X86_ShellCode), MEM_RELEASE);
     end;
   finally
     CloseHandle(hProc);
@@ -683,9 +691,10 @@ var
   ShellCode: array of Byte;
   pShellCode: PByte;
   BytesWriten: SIZE_T;
-  dwThreadId, dwExitCode: DWORD;
+  dwThreadId, dwExitCode, dwWaitResult: DWORD;
 begin
   Result := False;
+  dwWaitResult := WAIT_OBJECT_0;
   SetLength(ShellCode, X64_PMM_MMF_Off + 48 + Length(PMM_GetRemoteWndInfo) shl 1);
   pShellCode := VirtualAllocEx(hProc, nil, Length(ShellCode),
     MEM_COMMIT or MEM_TOP_DOWN, PAGE_EXECUTE_READWRITE);
@@ -730,11 +739,17 @@ begin
       Length(ShellCode), BytesWriten) then Exit;
     hThread := CreateRemoteThread(hProc, nil, 0, pShellCode, nil, 0, dwThreadId);
     if hThread = 0 then Exit;
-    if WaitForSingleObject(hThread, 1000) = WAIT_OBJECT_0 then
-      if GetExitCodeThread(hThread, dwExitCode) then
-        Result := dwExitCode = NO_ERROR;
+    try
+      dwWaitResult := WaitForSingleObject(hThread, 1000);
+      if dwWaitResult = WAIT_OBJECT_0 then
+        if GetExitCodeThread(hThread, dwExitCode) then
+          Result := dwExitCode = NO_ERROR;
+    finally
+      CloseHandle(hThread);
+    end;
   finally
-    VirtualFreeEx(hProc, pShellCode, Length(ShellCode), MEM_RELEASE);
+    if dwWaitResult = WAIT_OBJECT_0 then
+      VirtualFreeEx(hProc, pShellCode, Length(ShellCode), MEM_RELEASE);
   end;
 end;
 

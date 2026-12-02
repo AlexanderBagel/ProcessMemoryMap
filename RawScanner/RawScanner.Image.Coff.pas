@@ -7,7 +7,7 @@
 //  *           : computed based on file images from disk.
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.2.30
+//  * Version   : 1.2.31
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -81,12 +81,14 @@ type
     destructor Destroy; override;
     function IsObjectFile: Boolean; override;
     function GetIs64Image: Boolean; override;
+    function GetSectionData(RvaAddr: DWORD; var Data: TSectionData): Boolean; override;
     function NumberOfSymbols: Integer; override;
     function SectionAtIndex(AIndex: Integer; out ASection: TSectionParams): Boolean; override;
     function SectionAtName(const AName: string; out ASection: TSectionParams): Boolean; override;
     function PointerToSymbolTable: ULONG_PTR64; override;
     function RawToVa(RawAddr: DWORD): ULONG_PTR64; override;
     function Rebase(Value: ULONG_PTR64): ULONG_PTR64; override;
+    function RestoreBase(Value: ULONG_PTR64): ULONG_PTR64; override;
     function RvaToRaw(RvaAddr: DWORD): DWORD; override;
     function RvaToVa(RvaAddr: DWORD): ULONG_PTR64; override;
     function VaToRaw(VaAddr: ULONG_PTR64): DWORD; override;
@@ -139,6 +141,7 @@ type
     function DebugData: TDebugInfoTypes; override;
     function DebugLinkPath: string; override;
     function DwarfDebugInfo: TDwarfDebugInfo; override;
+    function Gate: TAbstractImageGate; override;
     function GetSectionData(RvaAddr: DWORD; var Data: TSectionData): Boolean; override;
     function Image64: Boolean; override;
     function ImageBase: ULONG_PTR64; override;
@@ -210,6 +213,12 @@ begin
   Result := FImage.Image64;
 end;
 
+function TCoffImageGate.GetSectionData(RvaAddr: DWORD;
+  var Data: TSectionData): Boolean;
+begin
+  Result := FImage.GetSectionData(RvaAddr, Data);
+end;
+
 function TCoffImageGate.GetSectionParams(
   const ASection: TCoffSectionHeader): TSectionParams;
 const
@@ -252,6 +261,11 @@ begin
   ClearReplaced;
   FImage := ANewImage;
   FImageReplaced := True;
+end;
+
+function TCoffImageGate.RestoreBase(Value: ULONG_PTR64): ULONG_PTR64;
+begin
+  Result := Value;
 end;
 
 function TCoffImageGate.RvaToRaw(RvaAddr: DWORD): DWORD;
@@ -352,6 +366,11 @@ begin
     Result := FHeader.OptionalHeader64.FileAlignment
   else
     Result := FHeader.OptionalHeader32.FileAlignment;
+end;
+
+function TRawCoffImage.Gate: TAbstractImageGate;
+begin
+  Result := FImageGate;
 end;
 
 function TRawCoffImage.GetGnuDebugLink(Raw: TStream): string;

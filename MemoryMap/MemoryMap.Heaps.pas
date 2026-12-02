@@ -6,7 +6,7 @@
 //  * Purpose   : The class collects data about the process's heaps
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.4.41
+//  * Version   : 1.4.42
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -66,24 +66,114 @@ type
     procedure Update(PID: Cardinal; hProcess: THandle);
   public
     constructor Create; overload;
-    constructor Create(PID: Cardinal; hProcess: THandle;
-      AProgress: THeapProgressEvent = nil); overload;
+    constructor Create(PID: Cardinal; hProcess: THandle); overload;
     destructor Destroy; override;
     property Data: TList<THeapData> read FData;
+    property OnProgress: THeapProgressEvent read FProgress write FProgress;
   end;
 
 implementation
 
 uses
+  System.SyncObjs,
   MemoryMap.Core,
   MemoryMap.NtDll;
 
+const
+  HANDOFF_PENDING = 0;
+  HANDOFF_DONE = 1;
+  HANDOFF_ABANDONED = 2;
+
+type
+  THeapQueryState = class
+  public
+    PID: Cardinal;
+    DbgBuffer: PRtlDebugInformation;
+    Status: DWORD;
+    Progress: Integer;
+    Handoff: Integer;
+    Finished: TEvent;
+    constructor Create(APID: Cardinal);
+    destructor Destroy; override;
+  end;
+
+{ THeapQueryState }
+
+constructor THeapQueryState.Create(APID: Cardinal);
+begin
+  PID := APID;
+  Finished := TEvent.Create(nil, True, False, '');
+end;
+
+destructor THeapQueryState.Destroy;
+begin
+  Finished.Free;
+  inherited;
+end;
+
+function IsSmallBuffStatus(Value: DWORD): Boolean;
+const
+  STATUS_BUFFER_TOO_SMALL = $C0000023;
+begin
+  Result := (Value = STATUS_NO_MEMORY) or (Value = STATUS_BUFFER_TOO_SMALL);
+end;
+
+procedure QueryHeapDebugInformation(State: THeapQueryState);
+const
+  HEAP_QUERY_MIN_BUFFER_SIZE = $400000;
+  HEAP_QUERY_MAX_BUFFER_SIZE = $40000000;
+  HEAP_QUERY_FLAGS = RTL_QUERY_PROCESS_HEAP_SUMMARY or RTL_QUERY_PROCESS_HEAP_ENTRIES;
+var
+  BuffSize: NativeUInt;
+begin
+
+  // since the sequence Heap32ListFirst, Heap32ListNext, Heap32First, Heap32Next
+  // runs quite slowly due to the constant call
+  // to RtlQueryProcessDebugInformation on every iteration, we will replace that call
+  // with equivalent code without unnecessary duplication
+  // Creating a debug buffer
+
+  // [ru] т.к. связка Heap32ListFirst, Heap32ListNext, Heap32First, Heap32Next
+  // работает достаточно медленно, из-за постоянного вызова
+  // RtlQueryProcessDebugInformation на каждой итерации, мы заменим ее вызов
+  // аналогичным кодом без ненужного дубляжа
+  // Создаем отладочный буффер
+
+  try
+    BuffSize := HEAP_QUERY_MIN_BUFFER_SIZE;
+    State.DbgBuffer := RtlCreateQueryDebugBuffer(BuffSize, False);
+    while State.DbgBuffer <> nil do
+    begin
+      State.Status := RtlQueryProcessDebugInformation(
+        State.PID, HEAP_QUERY_FLAGS, State.DbgBuffer);
+      TInterlocked.Increment(State.Progress);
+      if not IsSmallBuffStatus(State.Status) then Break;
+      if BuffSize >= HEAP_QUERY_MAX_BUFFER_SIZE then Break;
+      RtlDestroyQueryDebugBuffer(State.DbgBuffer);
+      BuffSize := BuffSize shl 1;
+      State.DbgBuffer := RtlCreateQueryDebugBuffer(BuffSize, False);
+    end;
+  finally
+    if TInterlocked.CompareExchange(State.Handoff,
+      HANDOFF_DONE, HANDOFF_PENDING) = HANDOFF_ABANDONED then
+    begin
+
+      // The waiting side left on timeout, we clean up ourselves
+      // [ru] Ждущая сторона ушла по тайм-ауту, убираем сами
+
+      if State.DbgBuffer <> nil then
+        RtlDestroyQueryDebugBuffer(State.DbgBuffer);
+      State.Free;
+    end
+    else
+      State.Finished.SetEvent;
+  end;
+end;
+
 { THeap }
 
-constructor THeap.Create(PID: Cardinal; hProcess: THandle;
-  AProgress: THeapProgressEvent);
+constructor THeap.Create(PID: Cardinal; hProcess: THandle);
 begin
-  FProgress := AProgress;
   Create;
   try
     Update(PID, hProcess);
@@ -109,6 +199,61 @@ begin
     FProgress(Step, APecent);
 end;
 
+function IsHeapArrayLayoutValid(pArrayStart: PByte; Stride: NativeUInt;
+  HeapCount: Integer): Boolean;
+var
+  I: Integer;
+  HeapBase: NativeUInt;
+begin
+
+  // A layout is valid if every heap has a non-nil,
+  // page-aligned BaseAddress
+
+  // [ru] Раскладка верна, если у каждой кучи BaseAddress не nil
+  // и выровнен по странице
+
+  Result := False;
+  for I := 0 to HeapCount - 1 do
+  begin
+    HeapBase := NativeUInt(PRtlHeapInformation(pArrayStart +
+      NativeUInt(I) * Stride)^.BaseAddress);
+    if (HeapBase = 0) or ((HeapBase and $FFF) <> 0) then
+      Exit;
+  end;
+  Result := True;
+end;
+
+function SelectHeapArrayLayout(pProcessHeaps: PRTL_PROCESS_HEAPS;
+  out pArrayStart: PByte; out Stride: NativeUInt): Boolean;
+const
+  HEAP_INFORMATION_V2_TAG_SIZE = SizeOf(UInt64);
+  HEAP_ARRAY_V2_ALIGNMENT = SizeOf(UInt64);
+  HEAP_ARRAY_V2_OFFSET = (SizeOf(ULONG) + HEAP_ARRAY_V2_ALIGNMENT - 1) and
+    not (HEAP_ARRAY_V2_ALIGNMENT - 1);
+var
+  HeapCount: Integer;
+begin
+
+  // FIX KB5022845 (Build 22621.1265) New Heap Structure
+  // Chooses between the V1 layout (Win10 and older) and the V2 layout (Win11)
+  // by checking the heap base addresses.
+
+  // [ru] Фикс обновления KB5022845 (Build 22621.1265) Новая стируктура кучи
+  // Выбирает между раскладкой V1 (Win10 и ниже) и V2 (Win11)
+  // по базовым адресам куч.
+
+  HeapCount := pProcessHeaps^.NumberOfHeaps;
+
+  pArrayStart := PByte(@pProcessHeaps^.Heaps[0]);
+  Stride := SizeOf(TRtlHeapInformation);
+  if IsHeapArrayLayoutValid(pArrayStart, Stride, HeapCount) then
+    Exit(True);
+
+  pArrayStart := PByte(pProcessHeaps) + HEAP_ARRAY_V2_OFFSET;
+  Stride := SizeOf(TRtlHeapInformation) + HEAP_INFORMATION_V2_TAG_SIZE;
+  Result := IsHeapArrayLayoutValid(pArrayStart, Stride, HeapCount);
+end;
+
 procedure THeap.Update(PID: Cardinal; hProcess: THandle);
 const
   RTL_HEAP_BUSY = 1;
@@ -125,87 +270,72 @@ const
     RTL_HEAP_SETTABLE_FLAGS or RTL_HEAP_PROTECTED_ENTRY);
   ProgressHint = 'Loading heap... %d';
 
-  function CheckSmallBuff(Value: DWORD): Boolean;
-  const
-    STATUS_NO_MEMORY = $C0000017;
-    STATUS_BUFFER_TOO_SMALL = $C0000023;
-  begin
-    Result := (Value = STATUS_NO_MEMORY) or (Value = STATUS_BUFFER_TOO_SMALL);
-  end;
-
 var
   I, A: Integer;
   pDbgBuffer: PRtlDebugInformation;
   pHeapInformation: PRtlHeapInformation;
+  pHeapArrayStart: PByte;
+  HeapStride: NativeUInt;
   pHeapEntry: PRtrHeapEntry;
   dwAddr, dwLastSize: ULONG_PTR;
   hit_seg_count: Integer;
   HeapData: THeapData;
-  BuffSize: NativeUInt;
   MaxCursor, LastPercent, CurrentPercent: Integer;
-  Thread: TThread;
-  Event: THandle;
+  State: THeapQueryState;
+  LastProgress, CurrentProgress: Integer;
+  QuerySucceeded: Boolean;
 begin
 
-  // since the sequence Heap32ListFirst, Heap32ListNext, Heap32First, Heap32Next
-  // runs quite slowly due to the constant call
-  // to RtlQueryProcessDebugInformation on every iteration, we will replace that call
-  // with equivalent code without unnecessary duplication
-  // Creating a debug buffer
-
-  // [ru] т.к. связка Heap32ListFirst, Heap32ListNext, Heap32First, Heap32Next
-  // работает достаточно медленно, из-за постоянного вызова
-  // RtlQueryProcessDebugInformation на каждой итерации, мы заменим ее вызов
-  // аналогичным кодом без ненужного дубляжа
-  // Создаем отладочный буффер
-
-  BuffSize := $400000;
-  pDbgBuffer := RtlCreateQueryDebugBuffer(BuffSize, False);
-
-  // check if we can read information about the heaps right now?
-  // if the process is being debugged and is suspended, calling RtlQueryProcessDebugInformation
-  // will cause our process to hang, so in that case, we simply exit
-
-  // [ru] проверка, можем ли мы сейчас прочитать информацию о кучах?
-  // если процесс под отладкой и засуспенжен, то вызов RtlQueryProcessDebugInformation
-  // завесит наш процесс, поэтому в этом случае просто выходим
-
-  Event := CreateEvent(nil, True, False, nil);
-  try
-    Thread := TThread.CreateAnonymousThread(procedure()
-    begin
-      RtlQueryProcessDebugInformation(PID,
-        RTL_QUERY_PROCESS_HEAP_SUMMARY or RTL_QUERY_PROCESS_HEAP_ENTRIES,
-        pDbgBuffer);
-      SetEvent(Event);
-    end);
-    Thread.Start;
-    if WaitForSingleObject(Event, 200) = WAIT_TIMEOUT then
-    begin
-      TerminateThread(Thread.Handle, 0);
-      Thread.Free;
-      Exit;
-    end;
-  finally
-    CloseHandle(Event);
-  end;
-
-  // calculate the buffer size required to receive the information
-  // [ru] считаем размер буфера необходимого для получения информации
-
-  while CheckSmallBuff(RtlQueryProcessDebugInformation(PID,
-    RTL_QUERY_PROCESS_HEAP_SUMMARY or RTL_QUERY_PROCESS_HEAP_ENTRIES,
-    pDbgBuffer)) do
+  State := THeapQueryState.Create(PID);
+  TThread.CreateAnonymousThread(procedure()
   begin
 
-    // If the buffer size isn't enough, we increase it...
-    // [ru] если размера буфера не хватает, увеличиваем...
+    // We check whether we can read the heap information right now.
+    // If the process is being debugged and is suspended, the call to
+    // RtlQueryProcessDebugInformation will hang forever, so the whole query
+    // (including selecting the buffer size) is executed in a separate thread,
+    // and the main one will monitor its progress.
+    // We do not forcibly terminate the thread, since it may have acquired locks in ntdll.
 
-    RtlDestroyQueryDebugBuffer(pDbgBuffer);
-    BuffSize := BuffSize shl 1;
-    DoProgress('Calculate Heap Buff size: 0x' + IntToHex(BuffSize, 1), 0);
-    pDbgBuffer := RtlCreateQueryDebugBuffer(BuffSize, False);
+    // [ru] Проверяем, можем ли мы сейчас прочитать информацию о кучах.
+    // Если процесс под отладкой и остановлен, вызов RtlQueryProcessDebugInformation
+    // зависнет навсегда, поэтому весь запрос (включая подбор размера буфера)
+    // выполняется в отдельной нити, а главная будет следить за ее прогрессом.
+    // Нить принудительно не завершаем, т.к. она могла захватить блокировки в ntdll.
+
+    QueryHeapDebugInformation(State);
+  end).Start;
+
+  LastProgress := 0;
+  while State.Finished.WaitFor(200) <> wrSignaled do
+  begin
+    CurrentProgress := TInterlocked.CompareExchange(State.Progress, 0, 0);
+    if CurrentProgress = LastProgress then
+    begin
+
+      if TInterlocked.CompareExchange(State.Handoff,
+        HANDOFF_ABANDONED, HANDOFF_PENDING) = HANDOFF_PENDING then
+      begin
+        // The thread is hung - we leave
+        // [ru] Нить висит - уходим
+        Exit;
+      end;
+
+      // Otherwise, we wait for a signal from the thread
+      // [ru] В противном случае ждем сигнала от нити
+
+      State.Finished.WaitFor(INFINITE);
+      Break;
+    end;
+    LastProgress := CurrentProgress;
   end;
+
+  // The thread has finished its work, the buffer now belongs to us
+  // [ru] Нить закончила работу, буфер теперь принадлежит нам
+
+  pDbgBuffer := State.DbgBuffer;
+  QuerySucceeded := State.Status = STATUS_SUCCESS;
+  State.Free;
 
   if pDbgBuffer <> nil then
   try
@@ -214,16 +344,9 @@ begin
     // [ru] Запрашиваем информацию по списку куч процесса
 
     DoProgress('Query Heap data...', 0);
-    if RtlQueryProcessDebugInformation(PID,
-      RTL_QUERY_PROCESS_HEAP_SUMMARY or RTL_QUERY_PROCESS_HEAP_ENTRIES,
-      pDbgBuffer) = STATUS_SUCCESS then
+    if QuerySucceeded and SelectHeapArrayLayout(pDbgBuffer^.Heaps,
+      pHeapArrayStart, HeapStride) then
     begin
-
-      // get a pointer to the default heap
-      // [ru] Получаем указатель на кучу по умолчанию
-
-      pHeapInformation := @pDbgBuffer^.Heaps^.Heaps[0];
-
       LastPercent := 0;
       MaxCursor := pDbgBuffer^.Heaps^.NumberOfHeaps;
 
@@ -238,27 +361,12 @@ begin
         end;
 
         HeapData.ID := I;
-        pHeapEntry := pHeapInformation^.Entries;
-        if pHeapEntry = nil then
-        begin
-          // FIX KB5022845 (Build 22621.1265) New Heap Structure
-          with MemoryMapCore.PEB do
-            if (NtMajorVersion > 10) or
-              ((NtMajorVersion = 10) and (NtBuildNumber >= 22621)) then
-            begin
-              pHeapInformation := Pointer(PByte(pHeapInformation) +
-              {$IFDEF WIN32}
-              4
-              {$ELSE}
-              8
-              {$ENDIF});
-              pHeapEntry := pHeapInformation^.Entries;
-            end
-            else
-              Exit;
-        end;
 
-        if pHeapEntry = nil then Continue;
+        pHeapInformation := PRtlHeapInformation(pHeapArrayStart +
+          NativeUInt(I) * HeapStride);
+        pHeapEntry := pHeapInformation^.Entries;
+        if (pHeapEntry = nil) or (pHeapInformation^.NumberOfEntries = 0) then
+          Continue;
 
         dwAddr := NativeUInt(pHeapEntry^.u.s2.FirstBlock) +
           pHeapInformation^.EntryOverhead;
@@ -269,7 +377,8 @@ begin
         try
           hit_seg_count := 0;
 
-          while (pHeapEntry^.Flags and RTL_HEAP_SEGMENT) = RTL_HEAP_SEGMENT do
+          while (A < Integer(pHeapInformation^.NumberOfEntries)) and
+            ((pHeapEntry^.Flags and RTL_HEAP_SEGMENT) = RTL_HEAP_SEGMENT) do
           begin
 
             // If the block is marked with the RTL_HEAP_SEGMENT flag,
@@ -283,14 +392,10 @@ begin
             Inc(pHeapEntry);
             Inc(A);
             Inc(hit_seg_count);
-
-            // block boundary check
-            // [ru] проверка выхода за границы блоков
-
-            if A + hit_seg_count >=
-              Integer(pHeapInformation^.NumberOfEntries - 1) then
-              Break;
           end;
+
+          if A >= Integer(pHeapInformation^.NumberOfEntries) then
+            Break;
 
           // If the block is not the very first one in the segment,
           // then the current block address is equal to the address
@@ -302,11 +407,11 @@ begin
           if hit_seg_count = 0 then
             Inc(dwAddr, dwLastSize);
 
-          if pHeapEntry^.Flags and RTL_HEAP_FIXED <> 0 then
-            pHeapEntry^.Flags := LF32_FIXED
+          if pHeapEntry^.Flags and RTL_HEAP_SETTABLE_FLAG1 <> 0 then
+            pHeapEntry^.Flags := LF32_MOVEABLE
           else
-            if pHeapEntry^.Flags and RTL_HEAP_SETTABLE_FLAG1 <> 0 then
-              pHeapEntry^.Flags := LF32_MOVEABLE
+            if pHeapEntry^.Flags and RTL_HEAP_FIXED <> 0 then
+              pHeapEntry^.Flags := LF32_FIXED
             else
               if pHeapEntry^.Flags and RTL_HEAP_UNCOMMITTED_RANGE <> 0 then
                 pHeapEntry^.Flags := LF32_FREE;
@@ -319,12 +424,11 @@ begin
           HeapData.Wow64 := False;
           FData.Add(HeapData);
 
-         dwLastSize := pHeapEntry^.Size;
-         Inc(pHeapEntry);
+          dwLastSize := pHeapEntry^.Size;
+          Inc(pHeapEntry);
         finally
           Inc(A);
         end;
-        Inc(pHeapInformation);
       end;
     end;
   finally

@@ -58,6 +58,10 @@ object dlgRegionProps: TdlgRegionProps
       ShortCut = 13
       OnClick = mnuGotoAddressClick
     end
+    object mnuReference: TMenuItem
+      Caption = 'Search Reference to XXX'
+      OnClick = mnuReferenceClick
+    end
     object N3: TMenuItem
       Caption = '-'
     end

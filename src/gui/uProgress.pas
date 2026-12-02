@@ -6,7 +6,7 @@
 //  * Purpose   : Helper dialog for displaying progress
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -46,7 +46,7 @@ uses
 type
   TdlgProgress = class(TForm)
     Panel1: TPanel;
-    lblProgress: TLabel;
+    lblProgress: TStaticText;
     procedure FormDestroy(Sender: TObject);
     procedure FormCreate(Sender: TObject);
   private
@@ -103,11 +103,17 @@ begin
 end;
 
 procedure TdlgProgress.UpdateCaption(const Value: string; APosition: Integer);
+var
+  CurrentPB: TFWProgressBar;
 begin
   lblProgress.Caption := Value;
   lblProgress.Repaint;
-  ProgressBar.Position := APosition;
-  ProgressBar.Repaint;
+  if ProgressBarAdv.Visible then
+    CurrentPB := ProgressBarAdv
+  else
+    CurrentPB := ProgressBar;
+  CurrentPB.Position := APosition;
+  CurrentPB.Repaint;
 end;
 
 end.

@@ -5,7 +5,7 @@
 //  * Unit Name : ProcessMM.dpr
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -110,7 +110,8 @@ uses
   uWindows in 'src\gui\uWindows.pas' {dlgWindows},
   FWAniPaintBox in 'Controls\FWAniPaintBox.pas',
   RawScanner.Pdb in 'RawScanner\RawScanner.Pdb.pas',
-  uPdbManager in 'src\gui\uPdbManager.pas' {dlgPdbManager};
+  uPdbManager in 'src\gui\uPdbManager.pas' {dlgPdbManager},
+  uSearchEngine in 'src\uSearchEngine.pas';
 
 {$R *.res}
 

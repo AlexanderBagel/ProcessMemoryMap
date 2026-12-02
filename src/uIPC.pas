@@ -6,7 +6,7 @@
 //  * Purpose   : Unit for exchanging data between 32-bit and 64-bit processes
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -87,6 +87,7 @@ uses
 
 const
   DefIPCServerName = 'Process_Memory_Map_MMF';
+  IPCRequestTimeoutMs = 1500;
 
 var
   IPCServerMMFName: string = '';
@@ -197,8 +198,13 @@ begin
         end;
         M.Position := 0;
         SetLength(FMemoryMapData, M.Size);
-        M.ReadBuffer(FMemoryMapData[0], M.Size);
-        FRemoteData.Address := DWORD(@FMemoryMapData[0]);
+        if M.Size > 0 then
+        begin
+          M.ReadBuffer(FMemoryMapData[0], M.Size);
+          FRemoteData.Address := DWORD(@FMemoryMapData[0]);
+        end
+        else
+          FRemoteData.Address := 0;
         FRemoteData.Size := M.Size;
         Message.Result := LRESULT(@FRemoteData);
         Exit;
@@ -228,6 +234,7 @@ var
   IPCServerParams: TIPCServerParams;
   Process: THandle;
   lpNumberOfBytesRead: SIZE_T;
+  RequestResult: DWORD_PTR;
 begin
   Result := TMemoryStream.Create;
   if IPCServerMMFName = '' then Exit;
@@ -251,8 +258,9 @@ begin
     CloseHandle(MMFHandle);
   end;
   if IPCServerParams.WndHandle = 0 then Exit;
-  RemoteDataAddr := DWORD(SendMessage(IPCServerParams.WndHandle,
-    WM_GETMEMORYMAP, 0, PID));
+  if SendMessageTimeout(IPCServerParams.WndHandle, WM_GETMEMORYMAP, 0, PID,
+    SMTO_ABORTIFHUNG, IPCRequestTimeoutMs, @RequestResult) = 0 then Exit;
+  RemoteDataAddr := DWORD(RequestResult);
   Process := OpenProcess(PROCESS_QUERY_INFORMATION or PROCESS_VM_READ,
     False, IPCServerParams.PID);
   if Process = 0 then Exit;
@@ -277,6 +285,7 @@ var
   MMFHandle: THandle;
   Data: Pointer;
   IPCServerParams: TIPCServerParams;
+  RequestResult: DWORD_PTR;
 begin
   Result := False;
   if IPCServerMMFName = '' then Exit;  
@@ -300,8 +309,9 @@ begin
     CloseHandle(MMFHandle);
   end;
   if IPCServerParams.WndHandle = 0 then Exit;
-  Result := SendMessage(IPCServerParams.WndHandle,
-    WM_EXECUTEX86_GETWNDPROCLIST, 0, PID) = NO_ERROR;
+  if SendMessageTimeout(IPCServerParams.WndHandle, WM_EXECUTEX86_GETWNDPROCLIST,
+    0, PID, SMTO_ABORTIFHUNG, IPCRequestTimeoutMs, @RequestResult) = 0 then Exit;
+  Result := RequestResult = NO_ERROR;
 end;
 
 initialization

@@ -6,7 +6,7 @@
 //  * Purpose   : Declarations of required functions and types from NTDLL.DLL
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.4.41
+//  * Version   : 1.4.42
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -459,7 +459,7 @@ type
     Tags: PVOID;
     Entries: PRTL_HEAP_ENTRY;
     {
-    *** Unknown Pointer - since Win11 KB5022845 (Build 22621.1265)
+    *** Unknown Pointer (HeapID ???) - since Win11 KB5022845 (Build 22621.1265)
     }
   end;
   RTL_HEAP_INFORMATION = _RTL_HEAP_INFORMATION;

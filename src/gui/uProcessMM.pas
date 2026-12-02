@@ -6,7 +6,7 @@
 //  * Purpose   : Main form of the project
 //  * Author    : Alexander (Rouse_) Bagel
 //  * Copyright : © Fangorn Wizards Lab 1998 - 2026.
-//  * Version   : 1.7.54
+//  * Version   : 1.7.55
 //  * Home Page : http://rouse.drkb.ru
 //  * Home Blog : http://alexander-bagel.blogspot.ru
 //  ****************************************************************************
@@ -272,7 +272,7 @@ type
     procedure acNewsExecute(Sender: TObject);
   private
     FirstRun, ProcessOpen, MapPresent, FirstSelectProcess: Boolean;
-    ContinueState: TSymSrvContinueState;
+    ContinueState: TJobContinueState;
     NodeDataArrayLength: Integer;
     NodeDataArray: array of TNodeData;
     SearchString: string;
@@ -285,8 +285,8 @@ type
     RemoteGitInfo: TReseaseInfo;
     procedure AddShieldIconToMenu;
     procedure CalcNodeDataArraySize;
-    procedure InternalOpenProcess(AMap: TMemoryMap;
-      PID: DWORD; const ProcessName: string);
+    function InternalOpenProcess(AMap: TMemoryMap;
+      PID: DWORD; const ProcessName: string; UpdateView: Boolean = True): Boolean;
     procedure FillTreeView;
     function Search(const Value: string): Boolean;
     procedure TransmitDebugMapToSymbols;
@@ -298,7 +298,7 @@ type
       const FuncName, Description: string);
     procedure OnPdbLoad(Sender: TObject; State: TSymSrvProgressState;
       Pdb: TPdb; BytesReceived, TotalBytes: Int64;
-      var AContinueState: TSymSrvContinueState);
+      var AContinueState: TJobContinueState);
     procedure OnCancelBtnPress(Sender: TObject);
     procedure DelayedLoad(var Msg: TMessage); message WM_USER;
     procedure CheckUpdates(OnlyCheckNewest: Boolean);
@@ -482,7 +482,7 @@ begin
         PChar(Application.Title), MB_ICONERROR)
     else
       Application.MessageBox(PChar(Format(DumpSuccess, [DumpedSize])),
-        PChar(Application.Title), MB_ICONERROR);
+        PChar(Application.Title), MB_ICONINFORMATION);
   end;
 end;
 
@@ -555,8 +555,10 @@ begin
 end;
 
 procedure TdlgProcessMM.acNewsExecute(Sender: TObject);
+const
+  VersionLink = 'https://boosty.to/processmemorymap/posts/ae78c592-22c7-41c6-adf8-84cf9acc878c';
 begin
-  ShellExecute(Handle, 'open', 'https://boosty.to/processmemorymap', nil, nil, SW_SHOWNORMAL);
+  ShellExecute(Handle, 'open', PChar(VersionLink), nil, nil, SW_SHOWNORMAL);
 end;
 
 procedure TdlgProcessMM.acOpenExecute(Sender: TObject);
@@ -634,7 +636,8 @@ begin
       M := TMemoryMap.Create;
       try
         M.OnGetWow64Heaps := OnGetWow64Heaps;
-        InternalOpenProcess(M, NewPID, MemoryMapCore.ProcessName);
+        if not InternalOpenProcess(M, NewPID,
+          MemoryMapCore.ProcessName, False) then Exit;
         dlgComparator := TdlgComparator.Create(nil);
         try
           if dlgComparator.CompareMemoryMaps(MemoryMapCore, M) then
@@ -643,8 +646,12 @@ begin
         finally
           dlgComparator.Free;
         end;
-      finally
         ReplaceMemoryMap(M);
+        M := nil;
+        lblProcessPIDData.Caption := IntToStr(MemoryMapCore.PID);
+        FillTreeView;
+      finally
+        M.Free;
       end;
     end
     else
@@ -729,13 +736,8 @@ begin
 end;
 
 procedure TdlgProcessMM.acSearchDataExecute(Sender: TObject);
-var
-  Data: PNodeData;
 begin
   dlgFindData := TdlgFindData.Create(Application);
-  Data := GetSelectedNodeData;
-  if Data <> nil then
-    dlgFindData.edStartAddr.Text := UInt64ToStr(Data^.Address);
   dlgFindData.Show;
 end;
 
@@ -1353,11 +1355,12 @@ begin
   acSelectProcessExecute(nil);
 end;
 
-procedure TdlgProcessMM.InternalOpenProcess(AMap: TMemoryMap; PID: DWORD;
-  const ProcessName: string);
+function TdlgProcessMM.InternalOpenProcess(AMap: TMemoryMap; PID: DWORD;
+  const ProcessName: string; UpdateView: Boolean): Boolean;
 var
   Stopwatch: TStopwatch;
 begin
+  Result := False;
   if not TBaseAppForm.CloseAllBaseForm then Exit;
   dlgProgress := TdlgProgress.Create(Self);
   try
@@ -1407,6 +1410,9 @@ begin
           else
             AHint := LastProgressCaption + ' load DWARF lines.';
           end;
+          dlgProgress.ProgressBar.Max := 4;
+          dlgProgress.ProgressBar.Position := Integer(AStep);
+          dlgProgress.ProgressBar.Repaint;
           dlgProgress.ProgressBarAdv.HintLabel.Visible := False;
           dlgProgress.ProgressBarAdv.ShowCancelButton := False;
           dlgProgress.ProgressBarAdv.Visible := ACurrent <> AMax;
@@ -1418,7 +1424,7 @@ begin
         // RawScannerCore is configured, now it can be started
         // [ru] RawScannerCore настроен, теперь можно его запускать
 
-        ContinueState := scsRun;
+        ContinueState := jcsRun;
         DebugLog.Clear;
         RawScannerCore.InitFromProcess(PID);
 
@@ -1441,8 +1447,12 @@ begin
         Wow64Support.EnableRedirection;
       end;
     end);
-    lblProcessPIDData.Caption := IntToStr(MemoryMapCore.PID);
-    FillTreeView;
+    if UpdateView then
+    begin
+      lblProcessPIDData.Caption := IntToStr(MemoryMapCore.PID);
+      FillTreeView;
+    end;
+    Result := True;
   finally
     dlgProgress.Free;
   end;
@@ -1516,20 +1526,20 @@ end;
 
 procedure TdlgProcessMM.OnCancelBtnPress(Sender: TObject);
 begin
-  if ContinueState <> scsRun then Exit;
-  ContinueState := scsPause;
+  if ContinueState <> jcsRun then Exit;
+  ContinueState := jcsPause;
   if MessageBox(Handle, PChar('Cancel the download?' + sLineBreak +
     'The download of the current and all subsequent debug PDB files ' +
     'will be interrupted, until the process is reopened.'),
     PChar(Application.Title), MB_YESNO or MB_ICONQUESTION or MB_DEFBUTTON2) = IDYES then
   begin
-    ContinueState := scsCancel;
+    ContinueState := jcsCancel;
     RawScannerCore.DownloadPDB := False;
     if Assigned(dlgProgress) then
       dlgProgress.ProgressBarAdv.HintLabel.Text := 'Canceling...';
   end
   else
-    ContinueState := scsRun;
+    ContinueState := jcsRun;
 end;
 
 procedure TdlgProcessMM.OnGetWow64Heaps(Value: THeap);
@@ -1590,7 +1600,7 @@ end;
 
 procedure TdlgProcessMM.OnPdbLoad(Sender: TObject;
   State: TSymSrvProgressState; Pdb: TPdb; BytesReceived,
-  TotalBytes: Int64; var AContinueState: TSymSrvContinueState);
+  TotalBytes: Int64; var AContinueState: TJobContinueState);
 begin
   if State = spsConnecting then
   begin
@@ -1601,7 +1611,7 @@ begin
     dlgProgress.ProgressBarAdv.ShowCancelButton := True;
   end;
   dlgProgress.ProgressBarAdv.Visible := State = spsDownloading;
-  if ContinueState = scsRun then
+  if ContinueState = jcsRun then
     dlgProgress.ProgressBarAdv.HintLabel.Text := 'Downloaded: ' + SizeToStr3(BytesReceived);
   dlgProgress.ProgressBarAdv.Max := TotalBytes;
   dlgProgress.ProgressBarAdv.Position := BytesReceived;
